@@ -1,0 +1,500 @@
+<script setup lang="ts">
+import { reactive, ref, watch } from "vue";
+import { FolderOpen, Trash2, X } from "lucide-vue-next";
+import { api } from "../api/tauri";
+import type { AppKind, AppProfile, ProxyMode, ProxyProtocol } from "../types";
+
+const props = defineProps<{
+  open: boolean;
+  app: AppProfile | null;
+  defaultHost: string;
+  defaultPort: number;
+}>();
+
+const emit = defineEmits<{
+  (e: "close"): void;
+  (e: "save", app: AppProfile): void;
+  (e: "delete", id: string, name: string): void;
+}>();
+
+const ACCENT_PRESETS = [
+  "#4f46e5",
+  "#d97706",
+  "#0f766e",
+  "#2563eb",
+  "#7c3aed",
+  "#334155",
+  "#db2777",
+  "#059669",
+];
+
+const form = reactive({
+  id: "",
+  name: "",
+  kind: "gui" as AppKind,
+  iconText: "A",
+  accentColor: "#4f46e5",
+  description: "",
+  executablePath: "",
+  cliCommand: "",
+  proxyMode: "local_proxy" as ProxyMode,
+  customProtocol: "http" as ProxyProtocol,
+  customHost: "127.0.0.1",
+  customPort: 7897,
+  customUsername: "",
+  customPassword: "",
+  customNoProxy: "localhost,127.0.0.1,::1",
+  extraArgsText: "",
+  extraEnvText: "",
+  processNamesText: "",
+  singleInstanceWarning: true,
+  passChromiumProxyFlag: false,
+  builtin: false,
+});
+
+const isNew = ref(false);
+
+watch(
+  () => [props.open, props.app] as const,
+  ([isOpen, app]) => {
+    if (!isOpen) return;
+    if (app) {
+      isNew.value = false;
+      form.id = app.id;
+      form.name = app.name;
+      form.kind = app.kind;
+      form.iconText = app.iconText;
+      form.accentColor = app.accentColor || "#4f46e5";
+      form.description = app.description;
+      form.executablePath = app.executablePath;
+      form.cliCommand = app.cliCommand;
+      form.proxyMode = app.proxyMode;
+      form.customProtocol = app.customProxy?.protocol ?? "http";
+      form.customHost = app.customProxy?.host ?? props.defaultHost;
+      form.customPort = app.customProxy?.port ?? props.defaultPort;
+      form.customUsername = app.customProxy?.username ?? "";
+      form.customPassword = app.customProxy?.password ?? "";
+      form.customNoProxy = (app.customProxy?.noProxy ?? ["localhost", "127.0.0.1", "::1"]).join(",");
+      form.extraArgsText = app.extraArgs.join(" ");
+      form.extraEnvText = Object.entries(app.extraEnv)
+        .map(([k, v]) => `${k}=${v}`)
+        .join("\n");
+      form.processNamesText = app.processNames.join(", ");
+      form.singleInstanceWarning = app.singleInstanceWarning;
+      form.passChromiumProxyFlag = app.passChromiumProxyFlag;
+      form.builtin = app.builtin;
+    } else {
+      isNew.value = true;
+      form.id = "";
+      form.name = "";
+      form.kind = "gui";
+      form.iconText = "AI";
+      form.accentColor = "#4f46e5";
+      form.description = "";
+      form.executablePath = "";
+      form.cliCommand = "";
+      form.proxyMode = "local_proxy";
+      form.customProtocol = "http";
+      form.customHost = props.defaultHost;
+      form.customPort = props.defaultPort;
+      form.customUsername = "";
+      form.customPassword = "";
+      form.customNoProxy = "localhost,127.0.0.1,::1";
+      form.extraArgsText = "";
+      form.extraEnvText = "";
+      form.processNamesText = "";
+      form.singleInstanceWarning = true;
+      form.passChromiumProxyFlag = false;
+      form.builtin = false;
+    }
+  },
+  { immediate: true }
+);
+
+async function browseExecutable() {
+  const path = await api.pickExecutableFile();
+  if (path) {
+    form.executablePath = path;
+    if (!form.name.trim()) {
+      const fileName = path.split(/[\\/]/).pop() ?? "";
+      form.name = fileName.replace(/\.(exe|cmd|bat|ps1)$/i, "");
+    }
+    if (!form.processNamesText.trim()) {
+      const fileName = path.split(/[\\/]/).pop() ?? "";
+      if (fileName) form.processNamesText = fileName;
+    }
+  }
+}
+
+function handleSubmit() {
+  if (!form.name.trim()) return;
+
+  const extraEnv: Record<string, string> = {};
+  for (const line of form.extraEnvText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.includes("=")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim();
+    if (key) extraEnv[key] = val;
+  }
+
+  const extraArgs = form.extraArgsText
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const processNames = form.processNamesText
+    .split(/[,，\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const customNoProxy = form.customNoProxy
+    .split(/[,，\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const payload: AppProfile = {
+    id: form.id,
+    name: form.name.trim(),
+    kind: form.kind,
+    iconText: form.iconText.trim() || form.name.trim().slice(0, 1).toUpperCase(),
+    accentColor: form.accentColor,
+    description: form.description.trim(),
+    executablePath: form.executablePath.trim(),
+    cliCommand: form.cliCommand.trim(),
+    proxyMode: form.proxyMode,
+    customProxy:
+      form.proxyMode === "custom"
+        ? {
+            protocol: form.customProtocol,
+            host: form.customHost.trim() || "127.0.0.1",
+            port: Number(form.customPort) || 7897,
+            username: form.customUsername.trim(),
+            password: form.customPassword,
+            noProxy: customNoProxy,
+          }
+        : null,
+    extraArgs,
+    extraEnv,
+    processNames,
+    singleInstanceWarning: form.singleInstanceWarning,
+    passChromiumProxyFlag: form.passChromiumProxyFlag,
+    builtin: form.builtin,
+  };
+
+  emit("save", payload);
+}
+</script>
+
+<template>
+  <Teleport to="body">
+    <div
+      v-if="open"
+      class="fixed inset-0 z-50 flex items-center justify-end bg-slate-900/40 backdrop-blur-[2px]"
+      @click.self="emit('close')"
+    >
+      <div
+        class="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl border-l border-slate-200"
+      >
+        <div class="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+          <div>
+            <h2 class="text-lg font-semibold text-slate-900">
+              {{ isNew ? "添加自定义 AI 应用" : `编辑应用 · ${form.name}` }}
+            </h2>
+            <p class="text-xs text-slate-500 mt-0.5">
+              配置进程级环境变量与启动参数，不会修改系统全局代理或官方程序文件
+            </p>
+          </div>
+          <button
+            type="button"
+            class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+            @click="emit('close')"
+          >
+            <X class="h-5 w-5" />
+          </button>
+        </div>
+
+        <form class="flex-1 overflow-y-auto px-6 py-5 space-y-5" @submit.prevent="handleSubmit">
+          <!-- Basic Info -->
+          <div class="grid grid-cols-12 gap-4">
+            <div class="col-span-6">
+              <label class="block text-xs font-medium text-slate-700 mb-1.5">应用名称 *</label>
+              <input
+                v-model="form.name"
+                type="text"
+                required
+                placeholder="例如 Antigravity / Claude"
+                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
+              />
+            </div>
+            <div class="col-span-3">
+              <label class="block text-xs font-medium text-slate-700 mb-1.5">应用类型</label>
+              <select
+                v-model="form.kind"
+                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="gui">桌面应用 (GUI)</option>
+                <option value="cli">命令行 (CLI)</option>
+              </select>
+            </div>
+            <div class="col-span-3">
+              <label class="block text-xs font-medium text-slate-700 mb-1.5">徽章字符</label>
+              <input
+                v-model="form.iconText"
+                type="text"
+                maxlength="3"
+                placeholder="A"
+                class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-center font-semibold focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <!-- Accent Colors -->
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1.5">徽章强调色</label>
+            <div class="flex items-center gap-2">
+              <button
+                v-for="color in ACCENT_PRESETS"
+                :key="color"
+                type="button"
+                class="h-6 w-6 rounded-full transition-transform hover:scale-110"
+                :class="form.accentColor === color ? 'ring-2 ring-offset-2 ring-slate-900' : ''"
+                :style="{ backgroundColor: color }"
+                @click="form.accentColor = color"
+              />
+            </div>
+          </div>
+
+          <!-- Executable path / CLI command -->
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1.5">
+              {{ form.kind === "gui" ? "可执行文件路径 (.exe)" : "可执行文件路径（可选，留空按命令查找）" }}
+            </label>
+            <div class="flex gap-2">
+              <input
+                v-model="form.executablePath"
+                type="text"
+                placeholder="C:\Users\...\App.exe"
+                class="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                @click="browseExecutable"
+              >
+                <FolderOpen class="h-4 w-4" />
+                浏览
+              </button>
+            </div>
+          </div>
+
+          <div v-if="form.kind === 'cli'">
+            <label class="block text-xs font-medium text-slate-700 mb-1.5">CLI 命令名</label>
+            <input
+              v-model="form.cliCommand"
+              type="text"
+              placeholder="例如 codex / gemini / opencode"
+              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
+
+          <!-- Proxy Mode -->
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-2">代理模式</label>
+            <div class="grid grid-cols-2 gap-2.5">
+              <button
+                v-for="opt in [
+                  { value: 'local_proxy', label: '本地代理', desc: `使用默认 ${defaultHost}:${defaultPort}` },
+                  { value: 'custom', label: '自定义代理', desc: '为此应用配置独立端口或协议' },
+                  { value: 'system', label: '系统默认', desc: '继承系统环境，不覆写变量' },
+                  { value: 'direct', label: '直连配置', desc: '清空代理环境变量，强制直连' },
+                ]"
+                :key="opt.value"
+                type="button"
+                class="rounded-xl border p-3 text-left transition-all"
+                :class="
+                  form.proxyMode === opt.value
+                    ? 'border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500'
+                    : 'border-slate-200 hover:border-slate-300'
+                "
+                @click="form.proxyMode = opt.value as ProxyMode"
+              >
+                <div class="text-sm font-semibold text-slate-900">{{ opt.label }}</div>
+                <div class="text-xs text-slate-500 mt-0.5">{{ opt.desc }}</div>
+              </button>
+            </div>
+          </div>
+
+          <!-- Custom Proxy Panel -->
+          <div
+            v-if="form.proxyMode === 'custom'"
+            class="rounded-xl border border-amber-200 bg-amber-50/50 p-4 space-y-3"
+          >
+            <div class="text-xs font-semibold text-amber-900">独立代理配置</div>
+            <div class="grid grid-cols-12 gap-3">
+              <div class="col-span-3">
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">协议</label>
+                <select
+                  v-model="form.customProtocol"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                >
+                  <option value="http">HTTP</option>
+                  <option value="https">HTTPS</option>
+                  <option value="socks5">SOCKS5</option>
+                </select>
+              </div>
+              <div class="col-span-6">
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">主机</label>
+                <input
+                  v-model="form.customHost"
+                  type="text"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono"
+                />
+              </div>
+              <div class="col-span-3">
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">端口</label>
+                <input
+                  v-model.number="form.customPort"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono"
+                />
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">用户名（可选）</label>
+                <input
+                  v-model="form.customUsername"
+                  type="text"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">密码（可选）</label>
+                <input
+                  v-model="form.customPassword"
+                  type="password"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                />
+              </div>
+            </div>
+            <div>
+              <label class="block text-[11px] font-medium text-slate-600 mb-1">NO_PROXY（逗号分隔）</label>
+              <input
+                v-model="form.customNoProxy"
+                type="text"
+                class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+              />
+            </div>
+          </div>
+
+          <!-- Advanced Flags -->
+          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+            <div class="text-xs font-semibold text-slate-700">高级启动与防冲突选项</div>
+            <label v-if="form.kind === 'gui'" class="flex items-start gap-2.5 cursor-pointer">
+              <input
+                v-model="form.singleInstanceWarning"
+                type="checkbox"
+                class="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <div>
+                <div class="text-xs font-medium text-slate-800">启动前检测旧进程冲突</div>
+                <div class="text-[11px] text-slate-500">
+                  Electron / 单实例应用存在后台旧进程时弹窗提醒并提供一键重启
+                </div>
+              </div>
+            </label>
+            <label v-if="form.kind === 'gui'" class="flex items-start gap-2.5 cursor-pointer">
+              <input
+                v-model="form.passChromiumProxyFlag"
+                type="checkbox"
+                class="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <div>
+                <div class="text-xs font-medium text-slate-800">附加 Chromium 代理启动参数（--proxy-server）</div>
+                <div class="text-[11px] text-slate-500">
+                  适合 Antigravity / Electron 应用，确保内置网络栈与子进程同样生效
+                </div>
+              </div>
+            </label>
+
+            <div class="grid grid-cols-2 gap-3 pt-1">
+              <div>
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">进程名（逗号分隔）</label>
+                <input
+                  v-model="form.processNamesText"
+                  type="text"
+                  placeholder="Antigravity.exe"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label class="block text-[11px] font-medium text-slate-600 mb-1">附加命令行参数</label>
+                <input
+                  v-model="form.extraArgsText"
+                  type="text"
+                  placeholder="--disable-gpu"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-[11px] font-medium text-slate-600 mb-1">
+                额外环境变量（每行 KEY=VALUE）
+              </label>
+              <textarea
+                v-model="form.extraEnvText"
+                rows="2"
+                placeholder="NODE_USE_ENV_PROXY=1"
+                class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+              />
+            </div>
+
+            <div>
+              <label class="block text-[11px] font-medium text-slate-600 mb-1">备注说明</label>
+              <input
+                v-model="form.description"
+                type="text"
+                placeholder="可选的应用说明"
+                class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              />
+            </div>
+          </div>
+        </form>
+
+        <div class="flex items-center justify-between border-t border-slate-200 px-6 py-4 bg-slate-50">
+          <button
+            v-if="!isNew"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50"
+            @click="emit('delete', form.id, form.name)"
+          >
+            <Trash2 class="h-4 w-4" />
+            删除应用
+          </button>
+          <div v-else />
+          <div class="flex items-center gap-2.5">
+            <button
+              type="button"
+              class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              @click="emit('close')"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-700"
+              @click="handleSubmit"
+            >
+              保存配置
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </Teleport>
+</template>

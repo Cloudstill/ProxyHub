@@ -345,17 +345,31 @@ pub fn sanitize_config_for_export(cfg: &ProxyHubConfig) -> ProxyHubConfig {
 }
 
 pub fn export_config_json(cfg: &ProxyHubConfig, sanitize: bool) -> Result<String, String> {
+    let redacted;
     let target = if sanitize {
-        sanitize_config_for_export(cfg)
+        redacted = sanitize_config_for_export(cfg);
+        &redacted
     } else {
-        cfg.clone()
+        cfg
     };
-    serde_json::to_string_pretty(&target).map_err(|e| format!("导出配置失败: {e}"))
+    serde_json::to_string_pretty(target).map_err(|e| format!("导出配置失败: {e}"))
 }
 
 pub fn import_config_json(raw: &str) -> Result<ProxyHubConfig, String> {
     let mut cfg: ProxyHubConfig =
         serde_json::from_str(raw).map_err(|e| format!("JSON 格式无效: {e}"))?;
+    if cfg.schema_version > CURRENT_SCHEMA_VERSION {
+        return Err(format!("不支持的配置版本: {}", cfg.schema_version));
+    }
+    let mut ids = std::collections::HashSet::with_capacity(cfg.apps.len());
+    for app in &cfg.apps {
+        if app.id.trim().is_empty() {
+            return Err("导入配置中的应用 ID 不能为空".to_string());
+        }
+        if !ids.insert(app.id.as_str()) {
+            return Err(format!("导入配置包含重复的应用 ID: {}", app.id));
+        }
+    }
     if cfg.global_proxy.host.trim().is_empty() {
         return Err("globalProxy.host 不能为空".to_string());
     }
@@ -425,6 +439,27 @@ mod tests {
         let sanitized = sanitize_config_for_export(&cfg);
         assert_eq!(sanitized.global_proxy.password, "***REDACTED***");
         assert_eq!(sanitized.clash.secret, "***REDACTED***");
+    }
+
+    #[test]
+    fn import_rejects_future_schema_and_ambiguous_app_ids() {
+        let mut cfg = ProxyHubConfig::default();
+        cfg.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        let raw = export_config_json(&cfg, false).unwrap();
+        assert!(import_config_json(&raw).unwrap_err().contains("配置版本"));
+
+        cfg.schema_version = 0;
+        let raw = export_config_json(&cfg, false).unwrap();
+        assert_eq!(
+            import_config_json(&raw).unwrap().schema_version,
+            CURRENT_SCHEMA_VERSION
+        );
+        cfg.apps.push(cfg.apps[0].clone());
+        let raw = export_config_json(&cfg, false).unwrap();
+        assert!(import_config_json(&raw).unwrap_err().contains("重复"));
+        cfg.apps[0].id = " ".into();
+        let raw = export_config_json(&cfg, false).unwrap();
+        assert!(import_config_json(&raw).unwrap_err().contains("不能为空"));
     }
 
     #[test]

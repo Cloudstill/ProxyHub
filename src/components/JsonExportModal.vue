@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ModalFrame from "./ModalFrame.vue";
+import DialogNotices from "./DialogNotices.vue";
 import { onBeforeUnmount, ref, watch } from "vue";
 import { Check, Copy, Download, ShieldCheck, X } from "lucide-vue-next";
 import { api, isTauriRuntime } from "../api/tauri";
@@ -101,16 +103,11 @@ async function saveToFile() {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[2px]"
-      @click.self="requestClose"
-    >
+  <ModalFrame :open="open" :busy="busy" labelled-by="export-title" @close="emit('close')">
       <div class="w-full max-w-2xl rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[85vh]">
         <div class="flex items-center justify-between border-b border-slate-200 px-5 py-4">
           <div>
-            <h3 class="text-base font-semibold text-slate-900">导出 ProxyHub 配置 JSON</h3>
+            <h3 id="export-title" class="text-base font-semibold text-slate-900">导出 ProxyHub 配置 JSON</h3>
             <p class="text-xs text-slate-500 mt-0.5">可用于备份、多机同步或分享给团队成员</p>
           </div>
           <button
@@ -118,7 +115,7 @@ async function saveToFile() {
             class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
             @click="requestClose"
             :disabled="busy"
-            aria-label="关闭配置导出"
+            aria-label="关闭配置导出" autofocus
           >
             <X class="h-4 w-4" />
           </button>
@@ -137,11 +134,12 @@ async function saveToFile() {
           </label>
         </div>
 
-        <div class="flex-1 overflow-auto bg-slate-950 p-4">
+        <div class="min-h-0 flex-1 overflow-auto bg-slate-950 p-4">
           <pre class="text-xs font-mono text-slate-200 leading-relaxed whitespace-pre-wrap">{{ jsonContent }}</pre>
         </div>
 
-        <div class="flex items-center justify-end gap-2.5 border-t border-slate-200 bg-white px-5 py-3.5">
+        <DialogNotices />
+        <div class="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-200 bg-white px-5 py-3.5">
           <button
             type="button"
             class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
@@ -163,6 +161,5 @@ async function saveToFile() {
           </button>
         </div>
       </div>
-    </div>
-  </Teleport>
+  </ModalFrame>
 </template>

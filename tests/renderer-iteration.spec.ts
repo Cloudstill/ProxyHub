@@ -99,7 +99,7 @@ test("failed app changes retain the draft; retry preserves structured arguments"
   await expect(args).toHaveValue(JSON.stringify(app.extraArgs));
   await args.fill('["ok", 3]');
   await save.click();
-  await expect(page.getByRole("alert")).toContainText("JSON 字符串数组");
+  await expect(args).toHaveAccessibleDescription(/JSON 字符串数组/);
   await args.fill(JSON.stringify(app.extraArgs));
   await page.evaluate(() => {
     (window as Window & { __rendererFixture: Fixture }).__rendererFixture.failEdit = false;
@@ -119,13 +119,15 @@ test("failed app changes retain the draft; retry preserves structured arguments"
   await page.getByTitle("编辑配置").click();
   const del = page.getByRole("button", { name: "删除应用", exact: true });
   await del.click();
+  const confirmDelete = page.getByRole("button", { name: "确认删除配置", exact: true });
+  await confirmDelete.click();
   await expect(page.getByText(/删除失败/)).toBeVisible();
-  await expect(del).toBeVisible();
+  await expect(confirmDelete).toBeVisible();
   await page.evaluate(() => {
     (window as Window & { __rendererFixture: Fixture }).__rendererFixture.failDelete = false;
   });
-  await del.click();
-  await expect(del).not.toBeVisible();
+  await confirmDelete.click();
+  await expect(confirmDelete).not.toBeVisible();
   await expect(page.getByText("Fixture", { exact: true })).not.toBeVisible();
 });
 
@@ -160,12 +162,14 @@ test("export keeps an immutable selected snapshot and reopens with redaction on"
   await expect(sanitize).toBeDisabled();
   await expect(save).toBeDisabled();
   await expect(close).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "导出 ProxyHub 配置 JSON" })).toBeVisible();
   await page.evaluate(() => {
     const fixture = (window as Window & { __rendererFixture: Fixture }).__rendererFixture;
     fixture.failWrite = true;
     fixture.finishSave?.("/fixture/output.json");
   });
-  await expect(page.getByText(/导出配置失败/)).toBeVisible();
+  await expect(page.getByRole("dialog").getByRole("alert")).toContainText("导出配置失败");
   await expect(save).toBeEnabled();
   const writes = await page.evaluate(() =>
     (window as Window & { __rendererFixture: Fixture }).__rendererFixture.calls

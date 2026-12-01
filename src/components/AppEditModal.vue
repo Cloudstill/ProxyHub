@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from "vue";
+import ModalFrame from "./ModalFrame.vue";
+import DialogNotices from "./DialogNotices.vue";
+import { nextTick, reactive, ref, watch } from "vue";
 import { FolderOpen, Trash2, X } from "lucide-vue-next";
 import { api } from "../api/tauri";
 import { useProxyHubStore } from "../stores/proxyhub";
@@ -56,6 +58,10 @@ const form = reactive({
 
 const isNew = ref(false);
 const formError = ref("");
+const deleteArmed = ref(false);
+const deleteTrigger = ref<HTMLButtonElement | null>(null);
+const keepButton = ref<HTMLButtonElement | null>(null);
+const invalidField = ref("");
 const store = useProxyHubStore();
 const browsing = ref(false);
 let editorEpoch = 0;
@@ -64,8 +70,10 @@ watch(
   () => [props.open, props.app] as const,
   ([isOpen, app]) => {
     editorEpoch += 1;
+    deleteArmed.value = false;
     browsing.value = false;
     formError.value = "";
+    invalidField.value = "";
     if (!isOpen) return;
     if (app) {
       isNew.value = false;
@@ -142,11 +150,43 @@ function formatEnvironment(env: Record<string, string>) {
   return Object.entries(env).map(([key, value]) => `${key}=${value}`).join("\n");
 }
 
-function handleSubmit() {
+async function armDelete() {
+  deleteArmed.value = true;
+  await nextTick();
+  keepButton.value?.focus();
+}
+
+async function disarmDelete() {
+  deleteArmed.value = false;
+  await nextTick();
+  deleteTrigger.value?.focus();
+}
+
+function requestClose() {
   if (props.pending) return;
+  if (deleteArmed.value) void disarmDelete();
+  else emit("close");
+}
+
+function showFieldError(id: string, message: string) {
+  formError.value = message;
+  invalidField.value = id;
+  document.getElementById(id)?.focus();
+}
+
+function clearFieldError(event: Event) {
+  if (event.target instanceof HTMLElement && event.target.id === invalidField.value) {
+    formError.value = "";
+    invalidField.value = "";
+  }
+}
+
+function handleSubmit() {
+  if (props.pending || deleteArmed.value) return;
   formError.value = "";
+  invalidField.value = "";
   if (!form.name.trim()) {
-    formError.value = "请输入应用名称";
+    showFieldError("app-name", "请输入应用名称");
     return;
   }
   const customPort = Number(form.customPort);
@@ -154,7 +194,7 @@ function handleSubmit() {
     form.proxyMode === "custom" &&
     (!form.customHost.trim() || !Number.isInteger(customPort) || customPort < 1 || customPort > 65535)
   ) {
-    formError.value = "请输入自定义代理主机和 1–65535 的整数端口";
+    showFieldError(form.customHost.trim() ? "app-customPort" : "app-customHost", "请输入自定义代理主机和 1–65535 的整数端口");
     return;
   }
 
@@ -168,7 +208,7 @@ function handleSubmit() {
       const eqIdx = line.indexOf("=");
       const key = eqIdx >= 0 ? line.slice(0, eqIdx).trim() : "";
       if (!key) {
-        formError.value = "环境变量必须每行填写一个 KEY=VALUE";
+        showFieldError("app-extraEnvText", "环境变量必须每行填写一个 KEY=VALUE");
         return;
       }
       entries.push([key, line.slice(eqIdx + 1)]);
@@ -184,7 +224,7 @@ function handleSubmit() {
     }
     extraArgs = parsed;
   } catch {
-    formError.value = "附加命令行参数必须是 JSON 字符串数组";
+    showFieldError("app-extra-args", "附加命令行参数必须是 JSON 字符串数组");
     return;
   }
 
@@ -234,18 +274,13 @@ function handleSubmit() {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="fixed inset-0 z-50 flex items-center justify-end bg-slate-900/40 backdrop-blur-[2px]"
-      @click.self="pending || emit('close')"
-    >
+  <ModalFrame :open="open" drawer :busy="pending" fallback-focus-id="add-app-button" labelled-by="app-edit-title" @close="requestClose">
       <div
-        class="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl border-l border-slate-200"
+        class="flex h-full w-full max-w-xl flex-col min-w-0 bg-white shadow-2xl border-l border-slate-200"
       >
         <div class="flex items-center justify-between border-b border-slate-200 px-6 py-4">
           <div>
-            <h2 class="text-lg font-semibold text-slate-900">
+            <h2 id="app-edit-title" class="text-lg font-semibold text-slate-900">
               {{ isNew ? "添加自定义 AI 应用" : `编辑应用 · ${form.name}` }}
             </h2>
             <p class="text-xs text-slate-500 mt-0.5">
@@ -255,41 +290,48 @@ function handleSubmit() {
           <button
             type="button"
             class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-            @click="emit('close')"
-              :disabled="pending"
+            @click="requestClose"
+            :disabled="pending"
+            aria-label="关闭应用编辑器"
           >
             <X class="h-5 w-5" />
           </button>
         </div>
 
-        <form class="flex-1 overflow-y-auto px-6 py-5" @submit.prevent="handleSubmit">
-          <fieldset :disabled="pending" class="space-y-5">
+        <form id="app-edit-form" novalidate class="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6" @input="clearFieldError" @submit.prevent="handleSubmit">
+          <fieldset :disabled="pending || deleteArmed" class="min-w-0 space-y-5">
           <!-- Basic Info -->
-          <div class="grid grid-cols-12 gap-4">
-            <div class="col-span-6">
-              <label class="block text-xs font-medium text-slate-700 mb-1.5">应用名称 *</label>
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-12 sm:gap-4">
+            <div class="col-span-2 min-w-0 sm:col-span-6">
+              <label for="app-name" class="block text-xs font-medium text-slate-700 mb-1.5">应用名称 *</label>
               <input
                 v-model="form.name"
+                id="app-name"
+                :aria-invalid="invalidField === 'app-name' || undefined"
+                :aria-describedby="invalidField === 'app-name' ? 'app-edit-error' : undefined"
+                autofocus
                 type="text"
                 required
                 placeholder="例如 Antigravity / Claude"
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
               />
             </div>
-            <div class="col-span-3">
-              <label class="block text-xs font-medium text-slate-700 mb-1.5">应用类型</label>
+            <div class="min-w-0 sm:col-span-3">
+              <label for="app-kind" class="block text-xs font-medium text-slate-700 mb-1.5">应用类型</label>
               <select
                 v-model="form.kind"
+                id="app-kind"
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-indigo-500 focus:outline-none"
               >
-                <option value="gui">桌面应用 (GUI)</option>
-                <option value="cli">命令行 (CLI)</option>
+                <option value="gui">桌面应用</option>
+                <option value="cli">命令行</option>
               </select>
             </div>
-            <div class="col-span-3">
-              <label class="block text-xs font-medium text-slate-700 mb-1.5">徽章字符</label>
+            <div class="min-w-0 sm:col-span-3">
+              <label for="app-iconText" class="block text-xs font-medium text-slate-700 mb-1.5">徽章字符</label>
               <input
                 v-model="form.iconText"
+                id="app-iconText"
                 type="text"
                 maxlength="3"
                 placeholder="A"
@@ -301,10 +343,12 @@ function handleSubmit() {
           <!-- Accent Colors -->
           <div>
             <label class="block text-xs font-medium text-slate-700 mb-1.5">徽章强调色</label>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2" role="group" aria-label="徽章强调色">
               <button
                 v-for="color in ACCENT_PRESETS"
                 :key="color"
+                :aria-label="`徽章颜色 ${color}`"
+                :aria-pressed="form.accentColor === color"
                 type="button"
                 class="h-6 w-6 rounded-full transition-transform hover:scale-110"
                 :class="form.accentColor === color ? 'ring-2 ring-offset-2 ring-slate-900' : ''"
@@ -316,15 +360,16 @@ function handleSubmit() {
 
           <!-- Executable path / CLI command -->
           <div>
-            <label class="block text-xs font-medium text-slate-700 mb-1.5">
+            <label for="app-executablePath" class="block text-xs font-medium text-slate-700 mb-1.5">
               {{ form.kind === "gui" ? "可执行文件路径 (.exe)" : "可执行文件路径（可选，留空按命令查找）" }}
             </label>
             <div class="flex gap-2">
               <input
                 v-model="form.executablePath"
+                id="app-executablePath"
                 type="text"
                 placeholder="C:\Users\...\App.exe"
-                class="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-indigo-500 focus:outline-none"
+                class="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-indigo-500 focus:outline-none"
               />
               <button
                 type="button"
@@ -339,9 +384,10 @@ function handleSubmit() {
           </div>
 
           <div v-if="form.kind === 'cli'">
-            <label class="block text-xs font-medium text-slate-700 mb-1.5">CLI 命令名</label>
+            <label for="app-cliCommand" class="block text-xs font-medium text-slate-700 mb-1.5">CLI 命令名</label>
             <input
               v-model="form.cliCommand"
+              id="app-cliCommand"
               type="text"
               placeholder="例如 codex / gemini / opencode"
               class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-indigo-500 focus:outline-none"
@@ -351,7 +397,7 @@ function handleSubmit() {
           <!-- Proxy Mode -->
           <div>
             <label class="block text-xs font-medium text-slate-700 mb-2">代理模式</label>
-            <div class="grid grid-cols-2 gap-2.5">
+            <div class="grid grid-cols-2 gap-2.5" role="group" aria-label="代理模式">
               <button
                 v-for="opt in [
                   { value: 'local_proxy', label: '本地代理', desc: `使用默认 ${defaultHost}:${defaultPort}` },
@@ -360,6 +406,7 @@ function handleSubmit() {
                   { value: 'direct', label: '直连配置', desc: '清空代理环境变量，强制直连' },
                 ]"
                 :key="opt.value"
+                :aria-pressed="form.proxyMode === opt.value"
                 type="button"
                 class="rounded-xl border p-3 text-left transition-all"
                 :class="
@@ -383,9 +430,10 @@ function handleSubmit() {
             <div class="text-xs font-semibold text-amber-900">独立代理配置</div>
             <div class="grid grid-cols-12 gap-3">
               <div class="col-span-3">
-                <label class="block text-[11px] font-medium text-slate-600 mb-1">协议</label>
+                <label for="app-customProtocol" class="block text-[11px] font-medium text-slate-600 mb-1">协议</label>
                 <select
                   v-model="form.customProtocol"
+                  id="app-customProtocol"
                   class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
                 >
                   <option value="http">HTTP</option>
@@ -394,17 +442,23 @@ function handleSubmit() {
                 </select>
               </div>
               <div class="col-span-6">
-                <label class="block text-[11px] font-medium text-slate-600 mb-1">主机</label>
+                <label for="app-customHost" class="block text-[11px] font-medium text-slate-600 mb-1">主机</label>
                 <input
                   v-model="form.customHost"
+                  id="app-customHost"
+                  :aria-invalid="invalidField === 'app-customHost' || undefined"
+                  :aria-describedby="invalidField === 'app-customHost' ? 'app-edit-error' : undefined"
                   type="text"
                   class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono"
                 />
               </div>
               <div class="col-span-3">
-                <label class="block text-[11px] font-medium text-slate-600 mb-1">端口</label>
+                <label for="app-customPort" class="block text-[11px] font-medium text-slate-600 mb-1">端口</label>
                 <input
                   v-model.number="form.customPort"
+                  id="app-customPort"
+                  :aria-invalid="invalidField === 'app-customPort' || undefined"
+                  :aria-describedby="invalidField === 'app-customPort' ? 'app-edit-error' : undefined"
                   type="number"
                   min="1"
                   max="65535"
@@ -414,26 +468,29 @@ function handleSubmit() {
             </div>
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-[11px] font-medium text-slate-600 mb-1">用户名（可选）</label>
+                <label for="app-customUsername" class="block text-[11px] font-medium text-slate-600 mb-1">用户名（可选）</label>
                 <input
                   v-model="form.customUsername"
+                  id="app-customUsername"
                   type="text"
                   class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
                 />
               </div>
               <div>
-                <label class="block text-[11px] font-medium text-slate-600 mb-1">密码（可选）</label>
+                <label for="app-customPassword" class="block text-[11px] font-medium text-slate-600 mb-1">密码（可选）</label>
                 <input
                   v-model="form.customPassword"
+                  id="app-customPassword"
                   type="password"
                   class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
                 />
               </div>
             </div>
             <div>
-              <label class="block text-[11px] font-medium text-slate-600 mb-1">NO_PROXY（逗号分隔）</label>
+              <label for="app-customNoProxy" class="block text-[11px] font-medium text-slate-600 mb-1">NO_PROXY（逗号分隔）</label>
               <input
                 v-model="form.customNoProxy"
+                id="app-customNoProxy"
                 type="text"
                 class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
               />
@@ -472,9 +529,10 @@ function handleSubmit() {
 
             <div class="grid grid-cols-2 gap-3 pt-1">
               <div>
-                <label class="block text-[11px] font-medium text-slate-600 mb-1">进程名（逗号分隔）</label>
+                <label for="app-processNamesText" class="block text-[11px] font-medium text-slate-600 mb-1">进程名（逗号分隔）</label>
                 <input
                   v-model="form.processNamesText"
+                  id="app-processNamesText"
                   type="text"
                   placeholder="Antigravity.exe"
                   class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
@@ -484,6 +542,8 @@ function handleSubmit() {
                 <label class="block text-[11px] font-medium text-slate-600 mb-1" for="app-extra-args">附加命令行参数（JSON 数组）</label>
                 <input
                   id="app-extra-args"
+                  :aria-invalid="invalidField === 'app-extra-args' || undefined"
+                  :aria-describedby="invalidField === 'app-extra-args' ? 'app-edit-error' : undefined"
                   v-model="form.extraArgsText"
                   type="text"
                   placeholder='["--disable-gpu", "--label=two words"]'
@@ -493,11 +553,14 @@ function handleSubmit() {
             </div>
 
             <div>
-              <label class="block text-[11px] font-medium text-slate-600 mb-1">
+              <label for="app-extraEnvText" class="block text-[11px] font-medium text-slate-600 mb-1">
                 额外环境变量（每行 KEY=VALUE）
               </label>
               <textarea
                 v-model="form.extraEnvText"
+                id="app-extraEnvText"
+                :aria-invalid="invalidField === 'app-extraEnvText' || undefined"
+                :aria-describedby="invalidField === 'app-extraEnvText' ? 'app-edit-error' : undefined"
                 rows="2"
                 placeholder="NODE_USE_ENV_PROXY=1"
                 class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
@@ -505,9 +568,10 @@ function handleSubmit() {
             </div>
 
             <div>
-              <label class="block text-[11px] font-medium text-slate-600 mb-1">备注说明</label>
+              <label for="app-description" class="block text-[11px] font-medium text-slate-600 mb-1">备注说明</label>
               <input
                 v-model="form.description"
+                id="app-description"
                 type="text"
                 placeholder="可选的应用说明"
                 class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
@@ -515,15 +579,28 @@ function handleSubmit() {
             </div>
           </div>
           </fieldset>
-          <p v-if="formError" role="alert" class="mt-3 text-sm text-rose-700">{{ formError }}</p>
         </form>
+        <p v-if="formError" id="app-edit-error" role="alert" class="shrink-0 border-t border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-800">{{ formError }}</p>
 
-        <div class="flex items-center justify-between border-t border-slate-200 px-6 py-4 bg-slate-50">
+        <DialogNotices />
+        <section v-if="deleteArmed" aria-labelledby="delete-confirm-title" class="shrink-0 border-t border-rose-200 bg-rose-50 px-5 py-3">
+          <h3 id="delete-confirm-title" class="text-sm font-semibold text-rose-900">删除“{{ app?.name }}”的配置？</h3>
+          <p class="mt-1 text-xs text-rose-800">只移除此应用在 ProxyHub 中的配置，不会卸载应用。此操作不能撤销。</p>
+          <div class="mt-3 flex justify-end gap-2">
+            <button ref="keepButton" type="button" :disabled="pending"
+              class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" @click="disarmDelete">保留配置</button>
+            <button type="button" :disabled="pending"
+              class="rounded-lg bg-rose-700 px-3 py-2 text-sm font-semibold text-white"
+              @click="emit('delete', form.id, app?.name ?? form.name)">{{ pending ? "删除中…" : "确认删除配置" }}</button>
+          </div>
+        </section>
+        <div v-else class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 px-6 py-4 bg-slate-50">
           <button
             v-if="!isNew"
             type="button"
             class="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50"
-            @click="emit('delete', form.id, form.name)"
+            ref="deleteTrigger"
+            @click="armDelete"
             :disabled="pending"
           >
             <Trash2 class="h-4 w-4" />
@@ -540,16 +617,14 @@ function handleSubmit() {
               取消
             </button>
             <button
-              type="button"
+              type="submit" form="app-edit-form"
               class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-700"
-              @click="handleSubmit"
               :disabled="pending"
             >
-              保存配置
+              {{ pending ? "处理中…" : "保存配置" }}
             </button>
           </div>
         </div>
       </div>
-    </div>
-  </Teleport>
+  </ModalFrame>
 </template>

@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-vue-next";
 import { useProxyHubStore } from "./stores/proxyhub";
+import { dialogNoticeHost } from "./components/dialogNoticeHost";
 import AppsView from "./views/AppsView.vue";
 
 const DiagnosticsView = defineAsyncComponent(() => import("./views/DiagnosticsView.vue"));
@@ -166,10 +167,13 @@ onMounted(() => {
     </main>
 
     <!-- Toast Notifications -->
-    <div class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm">
+    <Teleport :to="dialogNoticeHost ?? 'body'" :disabled="!dialogNoticeHost">
+    <div v-if="store.toasts.length" class="flex flex-col gap-2"
+      :class="dialogNoticeHost ? 'px-4 py-2' : 'fixed bottom-4 inset-x-4 z-50 sm:left-auto sm:max-w-sm'">
       <div
         v-for="toast in store.toasts"
         :key="toast.id"
+        :role="toast.type === 'error' ? 'alert' : 'status'"
         class="flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 shadow-lg text-xs backdrop-blur-md"
         :class="{
           'bg-emerald-50/95 border-emerald-200 text-emerald-900': toast.type === 'success',
@@ -185,11 +189,13 @@ onMounted(() => {
         <button
           type="button"
           class="opacity-60 hover:opacity-100"
+          aria-label="关闭通知"
           @click="store.dismissToast(toast.id)"
         >
           <X class="h-3.5 w-3.5" />
         </button>
       </div>
     </div>
+    </Teleport>
   </div>
 </template>

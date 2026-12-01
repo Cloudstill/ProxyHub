@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ModalFrame from "./ModalFrame.vue";
+import DialogNotices from "./DialogNotices.vue";
 import { AlertTriangle, RefreshCw, Play, X } from "lucide-vue-next";
 import type { ProcessInstance } from "../types";
 
@@ -17,25 +19,21 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[2px]"
-      @click.self="emit('close')"
-    >
-      <div class="w-full max-w-md rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden">
+  <ModalFrame :open="open" labelled-by="conflict-title" @close="emit('close')">
+      <div class="w-full max-w-md rounded-2xl bg-white shadow-2xl border border-slate-200 max-h-full overflow-y-auto">
         <div class="flex items-start justify-between px-5 pt-5 pb-3">
           <div class="flex items-center gap-3">
             <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-600">
               <AlertTriangle class="h-5 w-5" />
             </div>
             <div>
-              <h3 class="text-base font-semibold text-slate-900">检测到旧进程运行中</h3>
+              <h3 id="conflict-title" class="text-base font-semibold text-slate-900">检测到旧进程运行中</h3>
               <p class="text-xs text-slate-500">{{ appName }} · 单实例环境变量防失效提醒</p>
             </div>
           </div>
           <button
             type="button"
+            aria-label="关闭冲突提醒"
             class="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
             @click="emit('close')"
           >
@@ -62,7 +60,10 @@ const emit = defineEmits<{
           </div>
         </div>
 
-        <div class="flex items-center justify-end gap-2 bg-slate-50 border-t border-slate-200 px-5 py-3.5">
+        <DialogNotices />
+        <p class="px-5 pb-3 text-xs text-slate-600">结束旧进程可能丢失未保存的工作。可先取消，保存工作后再启动。</p>
+        <div class="flex flex-wrap items-center justify-end gap-2 bg-slate-50 border-t border-slate-200 px-5 py-3.5">
+          <button type="button" autofocus class="rounded-lg px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100" @click="emit('close')">取消启动</button>
           <button
             type="button"
             class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1.5"
@@ -77,10 +78,9 @@ const emit = defineEmits<{
             @click="emit('force-restart')"
           >
             <RefreshCw class="h-3.5 w-3.5" />
-            结束旧进程并重启（推荐）
+            结束旧进程并重启
           </button>
         </div>
       </div>
-    </div>
-  </Teleport>
+  </ModalFrame>
 </template>

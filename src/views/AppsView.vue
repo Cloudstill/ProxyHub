@@ -258,6 +258,7 @@ async function handlePreviewImport(event: Event) {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700"
+          id="add-app-button"
           @click="openCreateModal"
         >
           <Plus class="h-3.5 w-3.5" />

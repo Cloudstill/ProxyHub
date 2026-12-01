@@ -509,18 +509,15 @@ async fn check_https_endpoint(
 }
 
 pub fn analyze_error_log(log_text: &str, cfg: &ProxyHubConfig) -> LogAnalysisResult {
-    let lowered = log_text.to_ascii_lowercase();
+    let matches = analyze_log_lines(log_text);
     let mut hits = Vec::new();
 
-    if lowered.contains("unexpected eof")
-        || lowered.contains("eof")
-        || lowered.contains("connection reset")
-    {
+    if let Some(line) = matches[LogRule::EofReset as usize] {
         hits.push(LogDiagnosisHit {
             rule_id: "eof-reset".to_string(),
             title: "连接被意外中断（EOF / Connection Reset）".to_string(),
             severity: "critical".to_string(),
-            matched_snippet: extract_matching_line(log_text, &["eof", "connection reset"]),
+            matched_snippet: format_log_snippet(line),
             explanation: "典型表现为浏览器 OAuth 登录成功，但桌面客户端连接 Google/OpenAI/Anthropic API 时被网络链路重置，通常因客户端未走代理或代理节点中断 TLS 连接。".to_string(),
             recommendations: vec![
                 format!(
@@ -533,21 +530,12 @@ pub fn analyze_error_log(log_text: &str, cfg: &ProxyHubConfig) -> LogAnalysisRes
         });
     }
 
-    if lowered.contains("tls")
-        || lowered.contains("ssl")
-        || lowered.contains("handshake")
-        || lowered.contains("x509")
-        || lowered.contains("self-signed")
-        || lowered.contains("certificate")
-    {
+    if let Some(line) = matches[LogRule::Tls as usize] {
         hits.push(LogDiagnosisHit {
             rule_id: "tls-handshake".to_string(),
             title: "TLS / 证书握手异常".to_string(),
             severity: "critical".to_string(),
-            matched_snippet: extract_matching_line(
-                log_text,
-                &["tls", "ssl", "handshake", "x509", "certificate"],
-            ),
+            matched_snippet: format_log_snippet(line),
             explanation: "客户端与远程 AI API 建立加密通道时失败，常见原因包括直连被阻断、代理协议配置错误（如把 SOCKS5 填成 HTTPS）、抓包工具自签名证书或 Fake-IP 导致的 SNI 异常。".to_string(),
             recommendations: vec![
                 "确认代理协议填写正确：Clash 混合端口通常使用 http://127.0.0.1:7897，而非 https://。".to_string(),
@@ -557,12 +545,12 @@ pub fn analyze_error_log(log_text: &str, cfg: &ProxyHubConfig) -> LogAnalysisRes
         });
     }
 
-    if lowered.contains("econnrefused") || lowered.contains("connection refused") || lowered.contains("actively refused") {
+    if let Some(line) = matches[LogRule::Refused as usize] {
         hits.push(LogDiagnosisHit {
             rule_id: "conn-refused".to_string(),
             title: "本地代理端口连接被拒绝（Connection Refused）".to_string(),
             severity: "critical".to_string(),
-            matched_snippet: extract_matching_line(log_text, &["econnrefused", "refused"]),
+            matched_snippet: format_log_snippet(line),
             explanation: "应用尝试连接配置的代理端口，但本机对应端口没有服务在监听。".to_string(),
             recommendations: vec![
                 "确认你的代理客户端（Clash Verge / Mihomo / v2rayN）已经启动。".to_string(),
@@ -571,25 +559,26 @@ pub fn analyze_error_log(log_text: &str, cfg: &ProxyHubConfig) -> LogAnalysisRes
         });
     }
 
-    if lowered.contains("407") || lowered.contains("proxy authentication") {
+    if let Some(line) = matches[LogRule::Auth as usize] {
         hits.push(LogDiagnosisHit {
             rule_id: "proxy-auth".to_string(),
             title: "代理需要身份认证（HTTP 407）".to_string(),
             severity: "warning".to_string(),
-            matched_snippet: extract_matching_line(log_text, &["407", "authentication"]),
-            explanation: "目标代理服务器开启了用户名/密码认证，但当前代理 URL 中未包含凭据。".to_string(),
+            matched_snippet: format_log_snippet(line),
+            explanation: "目标代理服务器开启了用户名/密码认证，但当前代理 URL 中未包含凭据。"
+                .to_string(),
             recommendations: vec![
-                "在「代理设置」或该应用的「自定义代理」中补全用户名和密码。".to_string(),
+                "在「代理设置」或该应用的「自定义代理」中补全用户名和密码。".to_string()
             ],
         });
     }
 
-    if lowered.contains("198.18.") || lowered.contains("fake-ip") {
+    if let Some(line) = matches[LogRule::FakeIp as usize] {
         hits.push(LogDiagnosisHit {
             rule_id: "fake-ip".to_string(),
             title: "疑似 Fake-IP 虚拟网段冲突".to_string(),
             severity: "warning".to_string(),
-            matched_snippet: extract_matching_line(log_text, &["198.18.", "fake-ip"]),
+            matched_snippet: format_log_snippet(line),
             explanation: "日志中出现 198.18.0.0/15 网段或 Fake-IP 字样，部分工具在直连 Fake-IP 时容易发生校验或路由异常。".to_string(),
             recommendations: vec![
                 "为该应用显式配置本地 HTTP 代理端口，让域名解析在代理侧完成。".to_string(),
@@ -598,13 +587,15 @@ pub fn analyze_error_log(log_text: &str, cfg: &ProxyHubConfig) -> LogAnalysisRes
         });
     }
 
-    if lowered.contains("enotfound") || lowered.contains("getaddrinfo") || lowered.contains("no such host") {
+    if let Some(line) = matches[LogRule::Dns as usize] {
         hits.push(LogDiagnosisHit {
             rule_id: "dns-error".to_string(),
             title: "域名解析失败（DNS Error）".to_string(),
             severity: "warning".to_string(),
-            matched_snippet: extract_matching_line(log_text, &["enotfound", "getaddrinfo", "no such host"]),
-            explanation: "应用无法将目标域名解析为 IP 地址，可能由于本机 DNS 异常或未正确走代理侧解析。".to_string(),
+            matched_snippet: format_log_snippet(line),
+            explanation:
+                "应用无法将目标域名解析为 IP 地址，可能由于本机 DNS 异常或未正确走代理侧解析。"
+                    .to_string(),
             recommendations: vec![
                 "检查网络连接并运行「一键诊断」查看 DNS 检查项结果。".to_string(),
                 "确保该应用通过 ProxyHub 使用本地代理模式，避免本机 DNS 污染。".to_string(),
@@ -612,12 +603,12 @@ pub fn analyze_error_log(log_text: &str, cfg: &ProxyHubConfig) -> LogAnalysisRes
         });
     }
 
-    if lowered.contains("etimedout") || lowered.contains("timed out") || lowered.contains("timeout") {
+    if let Some(line) = matches[LogRule::Timeout as usize] {
         hits.push(LogDiagnosisHit {
             rule_id: "timeout".to_string(),
             title: "网络请求超时（Timeout）".to_string(),
             severity: "warning".to_string(),
-            matched_snippet: extract_matching_line(log_text, &["timed out", "etimedout", "timeout"]),
+            matched_snippet: format_log_snippet(line),
             explanation: "连接在规定时间内未得到响应，通常是应用未走代理直接访问受限域名，或当前代理节点延迟过高/丢包。".to_string(),
             recommendations: vec![
                 "确认目标应用使用的是「本地代理」或「自定义代理」，而非「直连」。".to_string(),
@@ -629,7 +620,10 @@ pub fn analyze_error_log(log_text: &str, cfg: &ProxyHubConfig) -> LogAnalysisRes
     let summary = if hits.is_empty() {
         "未命中内置高频代理故障特征。建议先运行上方「一键网络诊断」并检查目标应用是否真的通过 ProxyHub 启动。".to_string()
     } else {
-        format!("共识别到 {} 项可能根因，请优先按高危项建议逐一排查。", hits.len())
+        format!(
+            "共识别到 {} 项可能根因，请优先按高危项建议逐一排查。",
+            hits.len()
+        )
     };
 
     LogAnalysisResult { hits, summary }
@@ -714,22 +708,93 @@ fn parse_port_from_server(server: &str) -> Option<u16> {
     candidate.rsplit(':').next()?.parse::<u16>().ok()
 }
 
-fn extract_matching_line(log_text: &str, keywords: &[&str]) -> String {
-    for line in log_text.lines() {
-        let low = line.to_ascii_lowercase();
-        if keywords.iter().any(|k| low.contains(k)) {
-            let trimmed = line.trim();
-            if trimmed.len() > 180 {
-                let mut end = 180;
-                while !trimmed.is_char_boundary(end) {
-                    end -= 1;
-                }
-                return format!("{}...", &trimmed[..end]);
-            }
-            return trimmed.to_string();
+#[derive(Clone, Copy)]
+enum LogRule {
+    EofReset,
+    Tls,
+    Refused,
+    Auth,
+    FakeIp,
+    Dns,
+    Timeout,
+}
+
+const LOG_RULES: [(LogRule, &[&str], &[&str]); 7] = [
+    (LogRule::EofReset, &["eof"], &["connection reset"]),
+    (
+        LogRule::Tls,
+        &["tls", "tlsv1", "tlsv2", "ssl", "sslv3", "x509"],
+        &["handshake", "self-signed", "certificate"],
+    ),
+    (
+        LogRule::Refused,
+        &[],
+        &["econnrefused", "connection refused", "actively refused"],
+    ),
+    (LogRule::Auth, &["407"], &["proxy authentication"]),
+    (LogRule::FakeIp, &[], &["198.18.", "198.19.", "fake-ip"]),
+    (
+        LogRule::Dns,
+        &[],
+        &["enotfound", "getaddrinfo", "no such host"],
+    ),
+    (
+        LogRule::Timeout,
+        &[],
+        &["timed out", "etimedout", "timeout"],
+    ),
+];
+
+fn analyze_log_lines(log_text: &str) -> [Option<&str>; LOG_RULES.len()] {
+    let mut first = [None; LOG_RULES.len()];
+    // ASCII lowercase preserves byte offsets, so evidence can refer back to the
+    // original text without allocating one lowercase string per line or per rule.
+    let lowered = log_text.to_ascii_lowercase();
+    for &(rule, tokens, phrases) in &LOG_RULES {
+        let offset = phrases
+            .iter()
+            .filter_map(|phrase| lowered.find(phrase))
+            .chain(
+                tokens
+                    .iter()
+                    .filter_map(|token| find_log_token(&lowered, token)),
+            )
+            .min();
+        if let Some(offset) = offset {
+            let line_start = log_text[..offset].rfind('\n').map_or(0, |at| at + 1);
+            let line_end = log_text[offset..]
+                .find('\n')
+                .map_or(log_text.len(), |at| offset + at);
+            first[rule as usize] = Some(&log_text[line_start..line_end]);
         }
     }
-    String::new()
+    first
+}
+
+fn find_log_token(text: &str, token: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    text.match_indices(token)
+        .map(|(offset, _)| offset)
+        .find(|&offset| {
+            !offset
+                .checked_sub(1)
+                .is_some_and(|previous| bytes[previous].is_ascii_alphanumeric())
+                && !bytes
+                    .get(offset + token.len())
+                    .is_some_and(u8::is_ascii_alphanumeric)
+        })
+}
+
+fn format_log_snippet(line: &str) -> String {
+    let line = line.trim();
+    if line.len() <= 180 {
+        return line.to_string();
+    }
+    let mut end = 180;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &line[..end])
 }
 
 fn redact_proxy_url(raw: &str) -> String {
@@ -758,7 +823,8 @@ mod tests {
     #[test]
     fn test_log_analyzer_eof_and_tls() {
         let cfg = ProxyHubConfig::default();
-        let sample = "Post \"https://oauth2.googleapis.com/token\": unexpected EOF during TLS handshake";
+        let sample =
+            "Post \"https://oauth2.googleapis.com/token\": unexpected EOF during TLS handshake";
         let res = analyze_error_log(sample, &cfg);
         assert!(res.hits.iter().any(|h| h.rule_id == "eof-reset"));
         assert!(res.hits.iter().any(|h| h.rule_id == "tls-handshake"));
@@ -767,12 +833,50 @@ mod tests {
     #[test]
     fn log_snippet_truncates_at_utf8_boundary() {
         let line = format!("EOF {}异常", "测".repeat(60));
-        let snippet = extract_matching_line(&line, &["eof"]);
+        let snippet = format_log_snippet(&line);
         assert!(snippet.starts_with("EOF "));
         assert!(snippet.ends_with("..."));
         assert!(snippet.len() <= 183);
         assert_eq!(snippet, format!("EOF {}...", "测".repeat(58)));
-        assert_eq!(extract_matching_line("EOF short", &["eof"]), "EOF short");
+        assert_eq!(format_log_snippet("EOF short"), "EOF short");
+    }
+
+    #[test]
+    fn log_hits_quote_first_line_matching_the_same_rule() {
+        let cfg = ProxyHubConfig::default();
+        let res = analyze_error_log(
+            "featureoff build=14070\nOriginal: SELF-SIGNED authority\nLater TLS text\nHTTP/1.1 407 denied",
+            &cfg,
+        );
+        let hits: Vec<_> = res
+            .hits
+            .iter()
+            .map(|h| (h.rule_id.as_str(), h.matched_snippet.as_str()))
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                ("tls-handshake", "Original: SELF-SIGNED authority"),
+                ("proxy-auth", "HTTP/1.1 407 denied")
+            ]
+        );
+        assert!(analyze_error_log("featureoff build=14070", &cfg)
+            .hits
+            .is_empty());
+    }
+
+    #[test]
+    fn log_rules_handle_noise_crlf_and_late_original_evidence() {
+        let cfg = ProxyHubConfig::default();
+        let mut fixture = "正常状态 featureoff build=14070\r\n".repeat(4096);
+        fixture.push_str("TLSv1.3 握手异常\r\n198.19.0.7\r\nEOF 后续\r\n");
+        let report = analyze_error_log(&fixture, &cfg);
+        let lines: Vec<_> = report
+            .hits
+            .into_iter()
+            .map(|hit| hit.matched_snippet)
+            .collect();
+        assert_eq!(lines, ["EOF 后续", "TLSv1.3 握手异常", "198.19.0.7"]);
     }
 
     #[test]

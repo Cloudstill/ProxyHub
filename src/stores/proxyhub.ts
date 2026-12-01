@@ -211,6 +211,25 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     toasts.value = toasts.value.filter((t) => t.id !== id);
   }
 
+  // The native lock orders disk commits, not delivery of full-config IPC replies.
+  // Apply every native config snapshot in the same lane as its source operation.
+  // Never carry a rejected save into the next task; independent probes stay parallel.
+  let configTail: Promise<void> = Promise.resolve();
+
+  function inConfigOrder<T>(task: () => Promise<T>): Promise<T> {
+    const result = configTail.then(task);
+    configTail = result.then(() => {}, () => {});
+    return result;
+  }
+
+  function acceptConfig(readOrWrite: () => Promise<ProxyHubConfig>) {
+    return inConfigOrder(async () => {
+      const committed = await readOrWrite();
+      config.value = committed;
+      return committed;
+    });
+  }
+
   async function initialize() {
     if (!isTauriRuntime()) {
       return;
@@ -218,11 +237,10 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     loading.value = true;
     try {
       const [cfg, cfgPath, sysProxy] = await Promise.all([
-        api.getConfig(),
+        acceptConfig(api.getConfig),
         api.getConfigPath(),
         api.getSystemProxy(),
       ]);
-      config.value = cfg;
       configPath.value = cfgPath;
       systemProxy.value = sysProxy;
 
@@ -244,15 +262,20 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     if (!isTauriRuntime()) return;
     scanning.value = true;
     try {
-      const results = await api.scanInstalledApps(applyDetectedPaths);
+      const results = applyDetectedPaths
+        ? await inConfigOrder(async () => {
+            const found = await api.scanInstalledApps(true);
+            // This command can persist detected paths. Keep its follow-up read
+            // inside the same operation so it cannot undo a later save/import.
+            config.value = await api.getConfig();
+            return found;
+          })
+        : await api.scanInstalledApps(false);
       const next: Record<string, DiscoveredAppResult> = {};
       for (const r of results) {
         next[r.appId] = r;
       }
       discoveryMap.value = next;
-      if (applyDetectedPaths) {
-        config.value = await api.getConfig();
-      }
       const foundCount = results.filter((r) => r.installed).length;
       if (!silent) {
         notify("success", `扫描完成：检测到 ${foundCount} 个已安装 AI 工具`);
@@ -285,7 +308,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return;
     }
     try {
-      config.value = await api.updateGlobalProxy(nextProxy);
+      await acceptConfig(() => api.updateGlobalProxy(nextProxy));
       notify("success", `默认代理已更新为 ${nextProxy.host}:${nextProxy.port}`);
       void detectPorts(true);
     } catch (err) {
@@ -300,7 +323,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return;
     }
     try {
-      config.value = await api.updateClashConfig(nextClash);
+      await acceptConfig(() => api.updateClashConfig(nextClash));
       notify("success", "已保存 Clash 联动配置");
       if (nextClash.enabled) {
         await refreshClashStatus(false);
@@ -316,7 +339,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return;
     }
     try {
-      config.value = await api.updatePreferences(prefs);
+      await acceptConfig(() => api.updatePreferences(prefs));
       notify("success", "偏好设置已保存");
     } catch (err) {
       notify("error", `保存偏好失败: ${String(err)}`);
@@ -343,7 +366,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return true;
     }
     try {
-      config.value = await api.upsertApp(app);
+      await acceptConfig(() => api.upsertApp(app));
       notify("success", `已保存 ${app.name} 配置`);
       void Promise.all([scanApps(false, true), refreshRuntimeStatuses()]);
       return true;
@@ -360,7 +383,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return true;
     }
     try {
-      config.value = await api.deleteApp(appId);
+      await acceptConfig(() => api.deleteApp(appId));
       notify("info", `已删除 ${name}`);
       return true;
     } catch (err) {
@@ -515,7 +538,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     if (!isTauriRuntime()) {
       return exportPreviewConfig(config.value, sanitize);
     }
-    return api.exportConfigString(sanitize);
+    return inConfigOrder(() => api.exportConfigString(sanitize));
   }
 
   async function importConfigFromString(raw: string) {
@@ -526,7 +549,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
         notify("success", "配置已导入（预览模式）");
         return;
       }
-      config.value = await api.importConfigString(raw);
+      await acceptConfig(() => api.importConfigString(raw));
       notify("success", "配置已成功导入并保存");
       await Promise.all([scanApps(false, true), refreshRuntimeStatuses()]);
     } catch (err) {

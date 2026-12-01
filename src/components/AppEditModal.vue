@@ -2,6 +2,7 @@
 import { reactive, ref, watch } from "vue";
 import { FolderOpen, Trash2, X } from "lucide-vue-next";
 import { api } from "../api/tauri";
+import { useProxyHubStore } from "../stores/proxyhub";
 import type { AppKind, AppProfile, ProxyMode, ProxyProtocol } from "../types";
 
 const props = defineProps<{
@@ -9,6 +10,7 @@ const props = defineProps<{
   app: AppProfile | null;
   defaultHost: string;
   defaultPort: number;
+  pending: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -53,10 +55,17 @@ const form = reactive({
 });
 
 const isNew = ref(false);
+const formError = ref("");
+const store = useProxyHubStore();
+const browsing = ref(false);
+let editorEpoch = 0;
 
 watch(
   () => [props.open, props.app] as const,
   ([isOpen, app]) => {
+    editorEpoch += 1;
+    browsing.value = false;
+    formError.value = "";
     if (!isOpen) return;
     if (app) {
       isNew.value = false;
@@ -75,10 +84,8 @@ watch(
       form.customUsername = app.customProxy?.username ?? "";
       form.customPassword = app.customProxy?.password ?? "";
       form.customNoProxy = (app.customProxy?.noProxy ?? ["localhost", "127.0.0.1", "::1"]).join(",");
-      form.extraArgsText = app.extraArgs.join(" ");
-      form.extraEnvText = Object.entries(app.extraEnv)
-        .map(([k, v]) => `${k}=${v}`)
-        .join("\n");
+      form.extraArgsText = JSON.stringify(app.extraArgs);
+      form.extraEnvText = formatEnvironment(app.extraEnv);
       form.processNamesText = app.processNames.join(", ");
       form.singleInstanceWarning = app.singleInstanceWarning;
       form.passChromiumProxyFlag = app.passChromiumProxyFlag;
@@ -100,7 +107,7 @@ watch(
       form.customUsername = "";
       form.customPassword = "";
       form.customNoProxy = "localhost,127.0.0.1,::1";
-      form.extraArgsText = "";
+      form.extraArgsText = "[]";
       form.extraEnvText = "";
       form.processNamesText = "";
       form.singleInstanceWarning = true;
@@ -112,37 +119,74 @@ watch(
 );
 
 async function browseExecutable() {
-  const path = await api.pickExecutableFile();
-  if (path) {
+  if (browsing.value || props.pending) return;
+  const requestEpoch = editorEpoch;
+  browsing.value = true;
+  try {
+    const path = await api.pickExecutableFile();
+    if (!path || !props.open || requestEpoch !== editorEpoch || props.pending) return;
     form.executablePath = path;
-    if (!form.name.trim()) {
-      const fileName = path.split(/[\\/]/).pop() ?? "";
-      form.name = fileName.replace(/\.(exe|cmd|bat|ps1)$/i, "");
+    const fileName = path.split(/[\\/]/).pop() ?? "";
+    if (!form.name.trim()) form.name = fileName.replace(/\.(exe|cmd|bat|ps1)$/i, "");
+    if (!form.processNamesText.trim() && fileName) form.processNamesText = fileName;
+  } catch (err) {
+    if (requestEpoch === editorEpoch) {
+      store.notify("error", `选择可执行文件失败: ${String(err)}`);
     }
-    if (!form.processNamesText.trim()) {
-      const fileName = path.split(/[\\/]/).pop() ?? "";
-      if (fileName) form.processNamesText = fileName;
-    }
+  } finally {
+    if (requestEpoch === editorEpoch) browsing.value = false;
   }
 }
 
-function handleSubmit() {
-  if (!form.name.trim()) return;
+function formatEnvironment(env: Record<string, string>) {
+  return Object.entries(env).map(([key, value]) => `${key}=${value}`).join("\n");
+}
 
-  const extraEnv: Record<string, string> = {};
-  for (const line of form.extraEnvText.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || !trimmed.includes("=")) continue;
-    const eqIdx = trimmed.indexOf("=");
-    const key = trimmed.slice(0, eqIdx).trim();
-    const val = trimmed.slice(eqIdx + 1).trim();
-    if (key) extraEnv[key] = val;
+function handleSubmit() {
+  if (props.pending) return;
+  formError.value = "";
+  if (!form.name.trim()) {
+    formError.value = "请输入应用名称";
+    return;
+  }
+  const customPort = Number(form.customPort);
+  if (
+    form.proxyMode === "custom" &&
+    (!form.customHost.trim() || !Number.isInteger(customPort) || customPort < 1 || customPort > 65535)
+  ) {
+    formError.value = "请输入自定义代理主机和 1–65535 的整数端口";
+    return;
   }
 
-  const extraArgs = form.extraArgsText
-    .split(/\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  let extraEnv: Record<string, string>;
+  if (props.app && form.extraEnvText === formatEnvironment(props.app.extraEnv)) {
+    extraEnv = { ...props.app.extraEnv };
+  } else {
+    const entries: [string, string][] = [];
+    for (const line of form.extraEnvText.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const eqIdx = line.indexOf("=");
+      const key = eqIdx >= 0 ? line.slice(0, eqIdx).trim() : "";
+      if (!key) {
+        formError.value = "环境变量必须每行填写一个 KEY=VALUE";
+        return;
+      }
+      entries.push([key, line.slice(eqIdx + 1)]);
+    }
+    extraEnv = Object.fromEntries(entries);
+  }
+
+  let extraArgs: string[];
+  try {
+    const parsed: unknown = JSON.parse(form.extraArgsText.trim() || "[]");
+    if (!Array.isArray(parsed) || !parsed.every((arg) => typeof arg === "string")) {
+      throw new Error("expected an array of strings");
+    }
+    extraArgs = parsed;
+  } catch {
+    formError.value = "附加命令行参数必须是 JSON 字符串数组";
+    return;
+  }
 
   const processNames = form.processNamesText
     .split(/[,，\n]/)
@@ -168,13 +212,15 @@ function handleSubmit() {
       form.proxyMode === "custom"
         ? {
             protocol: form.customProtocol,
-            host: form.customHost.trim() || "127.0.0.1",
-            port: Number(form.customPort) || 7897,
+            host: form.customHost.trim(),
+            port: customPort,
             username: form.customUsername.trim(),
             password: form.customPassword,
             noProxy: customNoProxy,
           }
-        : null,
+        : props.app?.customProxy
+          ? { ...props.app.customProxy, noProxy: [...props.app.customProxy.noProxy] }
+          : null,
     extraArgs,
     extraEnv,
     processNames,
@@ -192,7 +238,7 @@ function handleSubmit() {
     <div
       v-if="open"
       class="fixed inset-0 z-50 flex items-center justify-end bg-slate-900/40 backdrop-blur-[2px]"
-      @click.self="emit('close')"
+      @click.self="pending || emit('close')"
     >
       <div
         class="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl border-l border-slate-200"
@@ -210,12 +256,14 @@ function handleSubmit() {
             type="button"
             class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
             @click="emit('close')"
+              :disabled="pending"
           >
             <X class="h-5 w-5" />
           </button>
         </div>
 
-        <form class="flex-1 overflow-y-auto px-6 py-5 space-y-5" @submit.prevent="handleSubmit">
+        <form class="flex-1 overflow-y-auto px-6 py-5" @submit.prevent="handleSubmit">
+          <fieldset :disabled="pending" class="space-y-5">
           <!-- Basic Info -->
           <div class="grid grid-cols-12 gap-4">
             <div class="col-span-6">
@@ -282,6 +330,7 @@ function handleSubmit() {
                 type="button"
                 class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100"
                 @click="browseExecutable"
+                :disabled="browsing"
               >
                 <FolderOpen class="h-4 w-4" />
                 浏览
@@ -432,11 +481,12 @@ function handleSubmit() {
                 />
               </div>
               <div>
-                <label class="block text-[11px] font-medium text-slate-600 mb-1">附加命令行参数</label>
+                <label class="block text-[11px] font-medium text-slate-600 mb-1" for="app-extra-args">附加命令行参数（JSON 数组）</label>
                 <input
+                  id="app-extra-args"
                   v-model="form.extraArgsText"
                   type="text"
-                  placeholder="--disable-gpu"
+                  placeholder='["--disable-gpu", "--label=two words"]'
                   class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
                 />
               </div>
@@ -464,6 +514,8 @@ function handleSubmit() {
               />
             </div>
           </div>
+          </fieldset>
+          <p v-if="formError" role="alert" class="mt-3 text-sm text-rose-700">{{ formError }}</p>
         </form>
 
         <div class="flex items-center justify-between border-t border-slate-200 px-6 py-4 bg-slate-50">
@@ -472,6 +524,7 @@ function handleSubmit() {
             type="button"
             class="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50"
             @click="emit('delete', form.id, form.name)"
+            :disabled="pending"
           >
             <Trash2 class="h-4 w-4" />
             删除应用
@@ -482,6 +535,7 @@ function handleSubmit() {
               type="button"
               class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
               @click="emit('close')"
+              :disabled="pending"
             >
               取消
             </button>
@@ -489,6 +543,7 @@ function handleSubmit() {
               type="button"
               class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-700"
               @click="handleSubmit"
+              :disabled="pending"
             >
               保存配置
             </button>

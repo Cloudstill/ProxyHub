@@ -323,37 +323,49 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     }
   }
 
-  async function upsertApp(app: AppProfile) {
+  let nextPreviewAppNumber = 1;
+
+  async function upsertApp(app: AppProfile): Promise<boolean> {
     if (!isTauriRuntime()) {
-      const idx = config.value.apps.findIndex((a) => a.id === app.id);
-      if (idx >= 0) {
-        config.value.apps[idx] = cloneAppProfile(app);
-      } else {
-        config.value.apps.push(cloneAppProfile(app));
+      const draft = cloneAppProfile(app);
+      if (!draft.id.trim()) {
+        do {
+          draft.id = `preview-app-${nextPreviewAppNumber++}`;
+        } while (config.value.apps.some((existing) => existing.id === draft.id));
       }
-      notify("success", `已保存 ${app.name}`);
-      return;
+      const idx = config.value.apps.findIndex((existing) => existing.id === draft.id);
+      if (idx >= 0) {
+        config.value.apps[idx] = draft;
+      } else {
+        config.value.apps.push(draft);
+      }
+      notify("success", `已保存 ${draft.name}`);
+      return true;
     }
     try {
       config.value = await api.upsertApp(app);
       notify("success", `已保存 ${app.name} 配置`);
-      await Promise.all([scanApps(false, true), refreshRuntimeStatuses()]);
+      void Promise.all([scanApps(false, true), refreshRuntimeStatuses()]);
+      return true;
     } catch (err) {
       notify("error", `保存应用失败: ${String(err)}`);
+      return false;
     }
   }
 
-  async function deleteApp(appId: string, name: string) {
+  async function deleteApp(appId: string, name: string): Promise<boolean> {
     if (!isTauriRuntime()) {
       config.value.apps = config.value.apps.filter((a) => a.id !== appId);
       notify("info", `已删除 ${name}`);
-      return;
+      return true;
     }
     try {
       config.value = await api.deleteApp(appId);
       notify("info", `已删除 ${name}`);
+      return true;
     } catch (err) {
       notify("error", `删除失败: ${String(err)}`);
+      return false;
     }
   }
 

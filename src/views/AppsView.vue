@@ -27,6 +27,7 @@ const emit = defineEmits<{
 const store = useProxyHubStore();
 const editModalOpen = ref(false);
 const editingApp = ref<AppProfile | null>(null);
+const editPending = ref(false);
 const exportModalOpen = ref(false);
 
 const conflictState = ref<{
@@ -100,18 +101,26 @@ function openCreateModal() {
 }
 
 function openEditModal(app: AppProfile) {
-  editingApp.value = app;
+  editingApp.value = cloneAppProfile(app);
   editModalOpen.value = true;
 }
 
-async function handleSaveApp(app: AppProfile) {
-  await store.upsertApp(app);
-  editModalOpen.value = false;
+async function finishEdit(action: () => Promise<boolean>) {
+  if (editPending.value) return;
+  editPending.value = true;
+  try {
+    if (await action()) editModalOpen.value = false;
+  } finally {
+    editPending.value = false;
+  }
 }
 
-async function handleDeleteApp(id: string, name: string) {
-  await store.deleteApp(id, name);
-  editModalOpen.value = false;
+function handleSaveApp(app: AppProfile) {
+  return finishEdit(() => store.upsertApp(app));
+}
+
+function handleDeleteApp(id: string, name: string) {
+  return finishEdit(() => store.deleteApp(id, name));
 }
 
 async function quickSwitchMode(app: AppProfile, nextMode: ProxyMode) {
@@ -375,9 +384,10 @@ async function handleImportConfig() {
     <AppEditModal
       :open="editModalOpen"
       :app="editingApp"
+      :pending="editPending"
       :default-host="store.config.globalProxy.host"
       :default-port="store.config.globalProxy.port"
-      @close="editModalOpen = false"
+      @close="editPending || (editModalOpen = false)"
       @save="handleSaveApp"
       @delete="handleDeleteApp"
     />

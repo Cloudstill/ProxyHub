@@ -753,6 +753,7 @@ fn analyze_log_lines(log_text: &str) -> [Option<&str>; LOG_RULES.len()] {
     for &(rule, tokens, phrases) in &LOG_RULES {
         let offset = phrases
             .iter()
+            .filter(|&&phrase| lowered.contains(phrase))
             .filter_map(|phrase| lowered.find(phrase))
             .chain(
                 tokens
@@ -772,6 +773,9 @@ fn analyze_log_lines(log_text: &str) -> [Option<&str>; LOG_RULES.len()] {
 }
 
 fn find_log_token(text: &str, token: &str) -> Option<usize> {
+    if !text.contains(token) {
+        return None;
+    }
     let bytes = text.as_bytes();
     text.match_indices(token)
         .map(|(offset, _)| offset)

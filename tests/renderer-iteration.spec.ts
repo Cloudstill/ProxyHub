@@ -217,3 +217,53 @@ test("an old executable picker cannot alter a reopened app draft", async ({ page
   });
   await expect(executable).toHaveValue("/fixture/current.exe");
 });
+
+test("preview imports validate before replacing the current configuration", async ({ page }) => {
+  await page.goto("/");
+  const trigger = page.getByRole("button", { name: "导入 JSON", exact: true });
+  const selectConfig = async (contents: unknown) => {
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), trigger.click()]);
+    await chooser.setFiles({
+      name: "config.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(typeof contents === "string" ? contents : JSON.stringify(contents)),
+    });
+  };
+
+  const existing = page.getByText("Antigravity", { exact: true });
+  await expect(existing).toBeVisible();
+
+  await selectConfig("{not valid JSON");
+  await expect(page.getByText(/导入配置失败.*JSON 格式无效/)).toBeVisible();
+  await expect(existing).toBeVisible();
+
+  await selectConfig({ ...config, apps: [{ ...app, extraArgs: ["ok", 4] }] });
+  await expect(page.getByText(/导入配置失败.*extraArgs/)).toBeVisible();
+  await expect(existing).toBeVisible();
+
+  await selectConfig({ ...config, apps: [app, { ...app, name: "Duplicate fixture" }] });
+  await expect(page.getByText(/导入配置失败.*重复的应用 ID/)).toBeVisible();
+  await expect(existing).toBeVisible();
+
+  await selectConfig({ ...config, schemaVersion: 2 });
+  await expect(page.getByText(/导入配置失败.*不支持的配置版本/)).toBeVisible();
+  await expect(existing).toBeVisible();
+
+  const expected = { ...config, apps: [app] };
+  const { preferences: _preferences, ...noPreferences } = expected;
+  await selectConfig({ ...noPreferences, schemaVersion: 0 });
+  await expect(page.getByText("配置已导入（预览模式）")).toBeVisible();
+  await expect(page.getByText("Fixture", { exact: true })).toBeVisible();
+  await expect(existing).not.toBeVisible();
+  const exportButton = page.getByRole("button", { name: "导出配置 JSON", exact: true });
+  await exportButton.click();
+  const preview = page.locator("pre");
+  await expect(preview).toContainText('"schemaVersion": 1');
+  const exported = JSON.parse(await preview.innerText());
+  expect(exported).toEqual(expected);
+  await page.reload();
+  await expect(existing).toBeVisible();
+  await selectConfig(exported);
+  await expect(page.getByText("配置已导入（预览模式）")).toBeVisible();
+  await expect(page.getByText("Fixture", { exact: true })).toBeVisible();
+});

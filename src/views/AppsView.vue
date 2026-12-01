@@ -28,6 +28,8 @@ const store = useProxyHubStore();
 const editModalOpen = ref(false);
 const editingApp = ref<AppProfile | null>(null);
 const editPending = ref(false);
+const previewImportInput = ref<HTMLInputElement | null>(null);
+let previewImportEpoch = 0;
 const exportModalOpen = ref(false);
 
 const conflictState = ref<{
@@ -181,16 +183,30 @@ async function handleConflictLaunchAnyway() {
 
 async function handleImportConfig() {
   if (!isTauriRuntime()) {
-    store.notify("info", "请在 Tauri 桌面客户端中导入 JSON 配置文件");
+    previewImportInput.value?.click();
     return;
   }
-  const path = await api.pickJsonImportFile();
-  if (!path) return;
   try {
+    const path = await api.pickJsonImportFile();
+    if (!path) return;
     const raw = await api.readTextFile(path);
     await store.importConfigFromString(raw);
   } catch (err) {
     store.notify("error", `读取配置文件失败: ${String(err)}`);
+  }
+}
+
+async function handlePreviewImport(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  const request = ++previewImportEpoch;
+  try {
+    const raw = await file.text();
+    if (request === previewImportEpoch) await store.importConfigFromString(raw);
+  } catch (err) {
+    if (request === previewImportEpoch) store.notify("error", `读取配置文件失败: ${String(err)}`);
   }
 }
 </script>
@@ -381,6 +397,16 @@ async function handleImportConfig() {
     </div>
 
     <!-- Modals -->
+    <input
+      v-if="!store.isDesktop"
+      ref="previewImportInput"
+      type="file"
+      accept=".json,application/json"
+      hidden
+      aria-label="导入本地配置文件"
+      @change="handlePreviewImport"
+    />
+
     <AppEditModal
       :open="editModalOpen"
       :app="editingApp"

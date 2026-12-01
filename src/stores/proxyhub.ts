@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { api, isTauriRuntime } from "../api/tauri";
-import { cloneAppProfile, exportPreviewConfig } from "../config";
+import { cloneAppProfile, exportPreviewConfig, importPreviewConfig } from "../config";
 import type {
   AppProfile,
   AppRuntimeStatus,
@@ -519,12 +519,13 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
   }
 
   async function importConfigFromString(raw: string) {
-    if (!isTauriRuntime()) {
-      config.value = JSON.parse(raw) as ProxyHubConfig;
-      notify("success", "配置已导入（预览模式）");
-      return;
-    }
     try {
+      if (!isTauriRuntime()) {
+        const imported = importPreviewConfig(raw);
+        config.value = imported;
+        notify("success", "配置已导入（预览模式）");
+        return;
+      }
       config.value = await api.importConfigString(raw);
       notify("success", "配置已成功导入并保存");
       await Promise.all([scanApps(false, true), refreshRuntimeStatuses()]);

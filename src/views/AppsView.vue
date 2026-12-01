@@ -17,6 +17,7 @@ import AppEditModal from "../components/AppEditModal.vue";
 import ConflictModal from "../components/ConflictModal.vue";
 import JsonExportModal from "../components/JsonExportModal.vue";
 import { useProxyHubStore } from "../stores/proxyhub";
+import { cloneAppProfile } from "../config";
 import type { AppProfile, ProcessInstance, ProxyMode } from "../types";
 
 const emit = defineEmits<{
@@ -26,6 +27,9 @@ const emit = defineEmits<{
 const store = useProxyHubStore();
 const editModalOpen = ref(false);
 const editingApp = ref<AppProfile | null>(null);
+const editPending = ref(false);
+const previewImportInput = ref<HTMLInputElement | null>(null);
+let previewImportEpoch = 0;
 const exportModalOpen = ref(false);
 
 const conflictState = ref<{
@@ -99,28 +103,37 @@ function openCreateModal() {
 }
 
 function openEditModal(app: AppProfile) {
-  editingApp.value = app;
+  editingApp.value = cloneAppProfile(app);
   editModalOpen.value = true;
 }
 
-async function handleSaveApp(app: AppProfile) {
-  await store.upsertApp(app);
-  editModalOpen.value = false;
+async function finishEdit(action: () => Promise<boolean>) {
+  if (editPending.value) return;
+  editPending.value = true;
+  try {
+    if (await action()) editModalOpen.value = false;
+  } finally {
+    editPending.value = false;
+  }
 }
 
-async function handleDeleteApp(id: string, name: string) {
-  await store.deleteApp(id, name);
-  editModalOpen.value = false;
+function handleSaveApp(app: AppProfile) {
+  return finishEdit(() => store.upsertApp(app));
+}
+
+function handleDeleteApp(id: string, name: string) {
+  return finishEdit(() => store.deleteApp(id, name));
 }
 
 async function quickSwitchMode(app: AppProfile, nextMode: ProxyMode) {
   if (app.proxyMode === nextMode) return;
+  const snapshot = cloneAppProfile(app);
   const updated: AppProfile = {
-    ...structuredClone(app),
+    ...snapshot,
     proxyMode: nextMode,
     customProxy:
       nextMode === "custom"
-        ? app.customProxy ?? {
+        ? snapshot.customProxy ?? {
             protocol: store.config.globalProxy.protocol,
             host: store.config.globalProxy.host,
             port: store.config.globalProxy.port,
@@ -128,13 +141,13 @@ async function quickSwitchMode(app: AppProfile, nextMode: ProxyMode) {
             password: "",
             noProxy: [...store.config.globalProxy.noProxy],
           }
-        : app.customProxy,
+        : snapshot.customProxy,
   };
   await store.upsertApp(updated);
 }
 
-async function handleLaunch(app: AppProfile, forceRestart = false) {
-  const res = await store.launchApp(app.id, forceRestart);
+async function handleLaunch(app: AppProfile) {
+  const res = await store.launchApp(app.id);
   if (res.status === "conflict") {
     conflictState.value = {
       open: true,
@@ -149,37 +162,41 @@ async function handleLaunch(app: AppProfile, forceRestart = false) {
 async function handleConflictForceRestart() {
   const id = conflictState.value.appId;
   conflictState.value.open = false;
-  await store.launchApp(id, true);
+  await store.launchApp(id, "restart");
 }
 
 async function handleConflictLaunchAnyway() {
   const id = conflictState.value.appId;
-  const app = store.config.apps.find((a) => a.id === id);
   conflictState.value.open = false;
-  if (!app) return;
-  // Temporarily bypass warning by launching directly if user explicitly chose so
-  const saved = store.config.preferences.warnOnStaleProcess;
-  if (saved) {
-    await store.savePreferences({ ...store.config.preferences, warnOnStaleProcess: false });
-    await store.launchApp(id, false);
-    await store.savePreferences({ ...store.config.preferences, warnOnStaleProcess: true });
-  } else {
-    await store.launchApp(id, false);
-  }
+  await store.launchApp(id, "keep-existing");
 }
 
 async function handleImportConfig() {
   if (!isTauriRuntime()) {
-    store.notify("info", "请在 Tauri 桌面客户端中导入 JSON 配置文件");
+    previewImportInput.value?.click();
     return;
   }
-  const path = await api.pickJsonImportFile();
-  if (!path) return;
   try {
+    const path = await api.pickJsonImportFile();
+    if (!path) return;
     const raw = await api.readTextFile(path);
     await store.importConfigFromString(raw);
   } catch (err) {
     store.notify("error", `读取配置文件失败: ${String(err)}`);
+  }
+}
+
+async function handlePreviewImport(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  const request = ++previewImportEpoch;
+  try {
+    const raw = await file.text();
+    if (request === previewImportEpoch) await store.importConfigFromString(raw);
+  } catch (err) {
+    if (request === previewImportEpoch) store.notify("error", `读取配置文件失败: ${String(err)}`);
   }
 }
 </script>
@@ -231,6 +248,7 @@ async function handleImportConfig() {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700"
+          id="add-app-button"
           @click="openCreateModal"
         >
           <Plus class="h-3.5 w-3.5" />
@@ -358,7 +376,7 @@ async function handleImportConfig() {
             <button
               type="button"
               class="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-600 transition-colors"
-              @click="handleLaunch(app, false)"
+              @click="handleLaunch(app)"
             >
               <Terminal v-if="app.kind === 'cli'" class="h-3.5 w-3.5" />
               <Play v-else class="h-3.5 w-3.5" />
@@ -370,12 +388,23 @@ async function handleImportConfig() {
     </div>
 
     <!-- Modals -->
+    <input
+      v-if="!store.isDesktop"
+      ref="previewImportInput"
+      type="file"
+      accept=".json,application/json"
+      hidden
+      aria-label="导入本地配置文件"
+      @change="handlePreviewImport"
+    />
+
     <AppEditModal
       :open="editModalOpen"
       :app="editingApp"
+      :pending="editPending"
       :default-host="store.config.globalProxy.host"
       :default-port="store.config.globalProxy.port"
-      @close="editModalOpen = false"
+      @close="editPending || (editModalOpen = false)"
       @save="handleSaveApp"
       @delete="handleDeleteApp"
     />

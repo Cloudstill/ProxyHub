@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::clash::{fetch_clash_status, ClashStatus};
 use crate::config::{
-    config_file_path, export_config_json, import_config_json, save_config, AppProfile,
-    ClashConfig, GlobalProxyConfig, ProxyHubConfig, UiPreferences,
+    config_file_path, export_config_json, import_config_json, AppProfile, ClashConfig, ConfigSession,
+    GlobalProxyConfig, ProxyHubConfig, UiPreferences,
 };
 use crate::diagnostics::{
     analyze_error_log, probe_local_proxy_ports, run_full_diagnostics, DetectedProxyPort,
@@ -15,17 +15,21 @@ use crate::diagnostics::{
 use crate::discovery::{discover_apps, read_system_proxy, DiscoveredAppResult, SystemProxyInfo};
 use crate::launcher::{
     create_cli_shim, create_desktop_shortcut, get_all_runtime_statuses, launch_app,
-    terminate_app_processes, AppRuntimeStatus, ArtifactCreatedResult, LaunchResult,
+    terminate_app_processes, AppRuntimeStatus, ArtifactCreatedResult, ExistingProcessAction,
+    LaunchResult,
 };
 
 pub struct AppState {
-    pub config: Mutex<ProxyHubConfig>,
+    pub(crate) config: Mutex<ConfigSession>,
 }
 
 #[tauri::command]
 pub fn get_config(state: State<'_, AppState>) -> Result<ProxyHubConfig, String> {
-    let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    Ok(guard.clone())
+    state
+        .config
+        .lock()
+        .map_err(|_| "配置锁异常".to_string())?
+        .read_or_retry()
 }
 
 #[tauri::command]
@@ -38,16 +42,17 @@ pub fn update_global_proxy(
     state: State<'_, AppState>,
     global_proxy: GlobalProxyConfig,
 ) -> Result<ProxyHubConfig, String> {
+    let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
+    let current = guard.ready()?;
     if global_proxy.host.trim().is_empty() {
         return Err("代理主机地址不能为空".to_string());
     }
     if global_proxy.port == 0 {
         return Err("代理端口必须大于 0".to_string());
     }
-    let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    guard.global_proxy = global_proxy;
-    save_config(&guard)?;
-    Ok(guard.clone())
+    let mut next = current.clone();
+    next.global_proxy = global_proxy;
+    guard.commit(next)
 }
 
 #[tauri::command]
@@ -56,9 +61,9 @@ pub fn update_clash_config(
     clash: ClashConfig,
 ) -> Result<ProxyHubConfig, String> {
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    guard.clash = clash;
-    save_config(&guard)?;
-    Ok(guard.clone())
+    let mut next = guard.ready()?.clone();
+    next.clash = clash;
+    guard.commit(next)
 }
 
 #[tauri::command]
@@ -67,9 +72,9 @@ pub fn update_preferences(
     preferences: UiPreferences,
 ) -> Result<ProxyHubConfig, String> {
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    guard.preferences = preferences;
-    save_config(&guard)?;
-    Ok(guard.clone())
+    let mut next = guard.ready()?.clone();
+    next.preferences = preferences;
+    guard.commit(next)
 }
 
 #[tauri::command]
@@ -77,6 +82,8 @@ pub fn upsert_app(
     state: State<'_, AppState>,
     mut app: AppProfile,
 ) -> Result<ProxyHubConfig, String> {
+    let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
+    let current = guard.ready()?;
     if app.name.trim().is_empty() {
         return Err("应用名称不能为空".to_string());
     }
@@ -93,14 +100,13 @@ pub fn upsert_app(
             .to_string();
     }
 
-    let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    if let Some(existing) = guard.apps.iter_mut().find(|a| a.id == app.id) {
+    let mut next = current.clone();
+    if let Some(existing) = next.apps.iter_mut().find(|a| a.id == app.id) {
         *existing = app;
     } else {
-        guard.apps.push(app);
+        next.apps.push(app);
     }
-    save_config(&guard)?;
-    Ok(guard.clone())
+    guard.commit(next)
 }
 
 #[tauri::command]
@@ -109,9 +115,9 @@ pub fn delete_app(
     app_id: String,
 ) -> Result<ProxyHubConfig, String> {
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    guard.apps.retain(|a| a.id != app_id);
-    save_config(&guard)?;
-    Ok(guard.clone())
+    let mut next = guard.ready()?.clone();
+    next.apps.retain(|a| a.id != app_id);
+    guard.commit(next)
 }
 
 #[tauri::command]
@@ -120,12 +126,13 @@ pub fn scan_installed_apps(
     apply_detected_paths: bool,
 ) -> Result<Vec<DiscoveredAppResult>, String> {
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    let results = discover_apps(&guard.apps);
+    let results = discover_apps(&guard.ready()?.apps);
     if apply_detected_paths {
+        let mut next = guard.ready()?.clone();
         let mut changed = false;
         for res in &results {
             if let Some(detected) = &res.detected_path {
-                if let Some(app) = guard.apps.iter_mut().find(|a| a.id == res.app_id) {
+                if let Some(app) = next.apps.iter_mut().find(|a| a.id == res.app_id) {
                     if app.executable_path.trim().is_empty() {
                         app.executable_path = detected.clone();
                         changed = true;
@@ -134,7 +141,7 @@ pub fn scan_installed_apps(
             }
         }
         if changed {
-            save_config(&guard)?;
+            guard.commit(next)?;
         }
     }
     Ok(results)
@@ -144,8 +151,14 @@ pub fn scan_installed_apps(
 pub fn get_runtime_statuses(
     state: State<'_, AppState>,
 ) -> Result<Vec<AppRuntimeStatus>, String> {
-    let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    Ok(get_all_runtime_statuses(&guard.apps))
+    let apps = state
+        .config
+        .lock()
+        .map_err(|_| "配置锁异常".to_string())?
+        .ready()?
+        .apps
+        .clone();
+    Ok(get_all_runtime_statuses(&apps))
 }
 
 #[tauri::command]
@@ -153,25 +166,29 @@ pub fn launch_configured_app(
     state: State<'_, AppState>,
     app_id: String,
     force_restart: bool,
+    // Optional so callers predating the one-shot choice retain their normal warning.
+    allow_existing: Option<bool>,
 ) -> Result<LaunchResult, String> {
     let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    let app = guard
+    let cfg = guard.ready()?;
+    let app = cfg
         .apps
         .iter()
         .find(|a| a.id == app_id)
         .ok_or_else(|| format!("未找到应用：{app_id}"))?;
-    launch_app(
-        app,
-        &guard.global_proxy,
+    let existing = ExistingProcessAction::for_request(
         force_restart,
-        guard.preferences.warn_on_stale_process,
-    )
+        allow_existing,
+        cfg.preferences.warn_on_stale_process,
+    )?;
+    launch_app(app, &cfg.global_proxy, existing)
 }
 
 #[tauri::command]
 pub fn stop_running_app(state: State<'_, AppState>, app_id: String) -> Result<usize, String> {
     let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    let app = guard
+    let cfg = guard.ready()?;
+    let app = cfg
         .apps
         .iter()
         .find(|a| a.id == app_id)
@@ -185,12 +202,13 @@ pub fn generate_app_shortcut(
     app_id: String,
 ) -> Result<ArtifactCreatedResult, String> {
     let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    let app = guard
+    let cfg = guard.ready()?;
+    let app = cfg
         .apps
         .iter()
         .find(|a| a.id == app_id)
         .ok_or_else(|| format!("未找到应用：{app_id}"))?;
-    create_desktop_shortcut(app, &guard.global_proxy)
+    create_desktop_shortcut(app, &cfg.global_proxy)
 }
 
 #[tauri::command]
@@ -199,12 +217,13 @@ pub fn generate_cli_shim(
     app_id: String,
 ) -> Result<ArtifactCreatedResult, String> {
     let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    let app = guard
+    let cfg = guard.ready()?;
+    let app = cfg
         .apps
         .iter()
         .find(|a| a.id == app_id)
         .ok_or_else(|| format!("未找到应用：{app_id}"))?;
-    create_cli_shim(app, &guard.global_proxy)
+    create_cli_shim(app, &cfg.global_proxy)
 }
 
 #[tauri::command]
@@ -218,7 +237,7 @@ pub async fn detect_local_proxies(
 ) -> Result<Vec<DetectedProxyPort>, String> {
     let current_port = {
         let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-        guard.global_proxy.port
+        guard.ready()?.global_proxy.port
     };
     Ok(probe_local_proxy_ports(Some(current_port)).await)
 }
@@ -227,7 +246,7 @@ pub async fn detect_local_proxies(
 pub async fn check_clash_status(state: State<'_, AppState>) -> Result<ClashStatus, String> {
     let clash_cfg = {
         let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-        guard.clash.clone()
+        guard.ready()?.clash.clone()
     };
     Ok(fetch_clash_status(&clash_cfg).await)
 }
@@ -239,7 +258,7 @@ pub async fn run_diagnostics(
 ) -> Result<DiagnosticReport, String> {
     let cfg_snapshot = {
         let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-        guard.clone()
+        guard.ready()?.clone()
     };
     Ok(run_full_diagnostics(&cfg_snapshot, app_id).await)
 }
@@ -250,7 +269,7 @@ pub fn analyze_log_text(
     log_text: String,
 ) -> Result<LogAnalysisResult, String> {
     let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    Ok(analyze_error_log(&log_text, &guard))
+    Ok(analyze_error_log(&log_text, guard.ready()?))
 }
 
 #[tauri::command]
@@ -259,7 +278,7 @@ pub fn export_config_string(
     sanitize: bool,
 ) -> Result<String, String> {
     let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    export_config_json(&guard, sanitize)
+    export_config_json(guard.ready()?, sanitize)
 }
 
 #[tauri::command]
@@ -267,15 +286,22 @@ pub fn import_config_string(
     state: State<'_, AppState>,
     json_content: String,
 ) -> Result<ProxyHubConfig, String> {
-    let parsed = import_config_json(&json_content)?;
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    *guard = parsed.clone();
-    save_config(&guard)?;
-    Ok(parsed)
+    guard.ready()?;
+    let parsed = import_config_json(&json_content)?;
+    guard.commit(parsed)
 }
 
 #[tauri::command]
-pub fn save_text_file(path: String, content: String) -> Result<(), String> {
+pub fn save_text_file(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    // While blocked, even an export chosen via the old renderer can target the
+    // damaged config path. Keep this generic write disabled until recovery.
+    let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
+    guard.ready()?;
     fs::write(&path, content).map_err(|e| format!("写入文件失败: {e}"))
 }
 

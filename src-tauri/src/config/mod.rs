@@ -2,7 +2,9 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
 use url::Url;
 
 use crate::adapters::default_builtin_apps;
@@ -269,28 +271,136 @@ pub fn config_file_path() -> Result<PathBuf, String> {
     Ok(config_dir()?.join("config.json"))
 }
 
-pub fn load_config() -> Result<ProxyHubConfig, String> {
-    let path = config_file_path()?;
-    if !path.exists() {
-        let default_cfg = ProxyHubConfig::default();
-        save_config(&default_cfg)?;
-        return Ok(default_cfg);
-    }
-    let raw = fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {e}"))?;
-    let mut cfg: ProxyHubConfig =
-        serde_json::from_str(&raw).map_err(|e| format!("解析配置文件失败: {e}"))?;
-    if cfg.schema_version == 0 {
-        cfg.schema_version = CURRENT_SCHEMA_VERSION;
-    }
-    Ok(cfg)
+struct LoadedConfig {
+    path: PathBuf,
+    config: ProxyHubConfig,
+    file_existed: bool,
 }
 
-pub fn save_config(cfg: &ProxyHubConfig) -> Result<(), String> {
-    let path = config_file_path()?;
-    let content =
-        serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
-    fs::write(&path, content).map_err(|e| format!("保存配置失败: {e}"))?;
-    Ok(())
+pub(crate) struct ConfigSession {
+    loaded: Result<LoadedConfig, String>,
+}
+
+impl ConfigSession {
+    pub(crate) fn start() -> Self {
+        Self {
+            loaded: load_config(),
+        }
+    }
+
+    pub(crate) fn ready(&self) -> Result<&ProxyHubConfig, String> {
+        self.loaded
+            .as_ref()
+            .map(|loaded| &loaded.config)
+            .map_err(Clone::clone)
+    }
+
+    // Only the explicit config read may retry recovery. Older renderers that
+    // continue to send writes must not implicitly replace an unreadable file.
+    pub(crate) fn read_or_retry(&mut self) -> Result<ProxyHubConfig, String> {
+        self.read_or_retry_with(load_config)
+    }
+
+    fn read_or_retry_with(
+        &mut self,
+        load: impl FnOnce() -> Result<LoadedConfig, String>,
+    ) -> Result<ProxyHubConfig, String> {
+        if self.loaded.is_err() {
+            self.loaded = load();
+        }
+        self.ready().cloned()
+    }
+
+    pub(crate) fn commit(&mut self, next: ProxyHubConfig) -> Result<ProxyHubConfig, String> {
+        let loaded = self.loaded.as_mut().map_err(|err| err.clone())?;
+        match save_config_at(&loaded.path, &next, loaded.file_existed)? {
+            PublishConfig::Written => {
+                loaded.file_existed = true;
+                loaded.config = next;
+                Ok(loaded.config.clone())
+            }
+            PublishConfig::AlreadyExists => {
+                let message =
+                    "磁盘上已有配置文件，未覆盖。请重启 ProxyHub 以读取该文件。".to_string();
+                self.loaded = Err(message.clone());
+                Err(message)
+            }
+        }
+    }
+}
+
+fn load_config() -> Result<LoadedConfig, String> {
+    load_config_at(config_file_path()?)
+}
+
+fn load_config_at(path: PathBuf) -> Result<LoadedConfig, String> {
+    // A dangling link still occupies the path. Do not mistake it (or access
+    // denied, a directory, I/O errors, etc.) for a new installation.
+    match fs::read_to_string(&path) {
+        Ok(raw) => Ok(LoadedConfig {
+            path,
+            config: decode_config(&raw)?,
+            file_existed: true,
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(&path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(LoadedConfig {
+                    path,
+                    config: ProxyHubConfig::default(),
+                    file_existed: false,
+                }),
+                _ => Err(format!("配置文件无法读取，原文件未修改: {err}")),
+            }
+        }
+        Err(err) => Err(format!("配置文件无法读取，原文件未修改: {err}")),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PublishConfig {
+    Written,
+    AlreadyExists,
+}
+
+fn save_config_at(path: &Path, cfg: &ProxyHubConfig, replace: bool) -> Result<PublishConfig, String> {
+    let content = serde_json::to_vec_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+    let temp_path = path.with_file_name(format!(".config-{}.tmp", Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temp_path)
+        .map_err(|e| format!("保存配置失败: {e}"))?;
+    let result = file.write_all(&content).and_then(|_| file.sync_all());
+    // Close the staging file before publishing on Windows.
+    drop(file);
+    let publication = result
+        .map_err(|e| format!("保存配置失败: {e}"))
+        .and_then(|_| {
+            if replace {
+                fs::rename(&temp_path, path)
+                    .map(|()| PublishConfig::Written)
+                    .map_err(|e| format!("保存配置失败: {e}"))
+            } else {
+                // Publish a complete file without replacing an externally
+                // restored config or a concurrent first save.
+                match fs::hard_link(&temp_path, path) {
+                    Ok(()) => Ok(PublishConfig::Written),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Ok(PublishConfig::AlreadyExists)
+                    }
+                    Err(err) => Err(format!(
+                        "无法安全创建配置文件，请检查配置目录权限与文件系统的硬链接支持: {err}"
+                    )),
+                }
+            }
+        });
+    let _ = fs::remove_file(&temp_path);
+    publication
 }
 
 pub fn sanitize_config_for_export(cfg: &ProxyHubConfig) -> ProxyHubConfig {
@@ -312,17 +422,47 @@ pub fn sanitize_config_for_export(cfg: &ProxyHubConfig) -> ProxyHubConfig {
 }
 
 pub fn export_config_json(cfg: &ProxyHubConfig, sanitize: bool) -> Result<String, String> {
+    let redacted;
     let target = if sanitize {
-        sanitize_config_for_export(cfg)
+        redacted = sanitize_config_for_export(cfg);
+        &redacted
     } else {
-        cfg.clone()
+        cfg
     };
-    serde_json::to_string_pretty(&target).map_err(|e| format!("导出配置失败: {e}"))
+    serde_json::to_string_pretty(target).map_err(|e| format!("导出配置失败: {e}"))
 }
 
 pub fn import_config_json(raw: &str) -> Result<ProxyHubConfig, String> {
-    let mut cfg: ProxyHubConfig =
-        serde_json::from_str(raw).map_err(|e| format!("JSON 格式无效: {e}"))?;
+    decode_config(raw)
+}
+
+fn decode_config(raw: &str) -> Result<ProxyHubConfig, String> {
+    // Read the version independently so future schemas get an explicit version
+    // error even if they move or redefine fields used by the current release.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Version {
+        schema_version: u32,
+    }
+    fn location(e: serde_json::Error) -> String {
+        // Serde's detailed error can contain literal field values, including credentials.
+        format!("JSON 格式或字段无效（第 {} 行，第 {} 列）", e.line(), e.column())
+    }
+    let version: Version = serde_json::from_str(raw).map_err(location)?;
+    if version.schema_version > CURRENT_SCHEMA_VERSION {
+        return Err(format!("不支持的配置版本: {}", version.schema_version));
+    }
+
+    let mut cfg: ProxyHubConfig = serde_json::from_str(raw).map_err(location)?;
+    let mut ids = std::collections::HashSet::with_capacity(cfg.apps.len());
+    for app in &cfg.apps {
+        if app.id.trim().is_empty() {
+            return Err("配置中的应用 ID 不能为空".to_string());
+        }
+        if !ids.insert(app.id.as_str()) {
+            return Err("配置中存在重复的应用 ID".to_string());
+        }
+    }
     if cfg.global_proxy.host.trim().is_empty() {
         return Err("globalProxy.host 不能为空".to_string());
     }
@@ -338,6 +478,188 @@ pub fn import_config_json(raw: &str) -> Result<ProxyHubConfig, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("proxyhub-{}", Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn config_path(&self) -> PathBuf {
+            self.0.join("config.json")
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn session_at(path: &Path) -> ConfigSession {
+        ConfigSession {
+            loaded: load_config_at(path.to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn failed_save_keeps_the_live_config() {
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        let mut session = session_at(&path);
+        let original_port = session.ready().unwrap().global_proxy.port;
+        let mut candidate = session.ready().unwrap().clone();
+        candidate.global_proxy.port = 8888;
+        assert!(!path.exists()); // missing first run didn't need to create the file
+        fs::remove_dir(&dir.0).unwrap();
+        assert!(session.commit(candidate.clone()).is_err());
+        assert_eq!(session.ready().unwrap().global_proxy.port, original_port);
+
+        fs::create_dir(&dir.0).unwrap();
+        assert_eq!(session.commit(candidate).unwrap().global_proxy.port, 8888);
+        assert_eq!(session.ready().unwrap().global_proxy.port, 8888);
+        assert_eq!(session_at(&path).ready().unwrap().global_proxy.port, 8888);
+    }
+
+    #[test]
+    fn config_file_replacement_and_staging_cleanup() {
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        let mut session = session_at(&path);
+        let cfg = session.ready().unwrap().clone();
+        session.commit(cfg).unwrap();
+
+        let mut next = session.ready().unwrap().clone();
+        next.global_proxy.port = 8888;
+        session.commit(next.clone()).unwrap();
+        assert_eq!(session_at(&path).ready().unwrap().global_proxy.port, 8888);
+
+        let blocked = dir.0.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        assert!(save_config_at(&blocked, &next, true).is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn damaged_or_unsupported_config_is_blocked_without_touching_existing_bytes() {
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        let mut invalid_value = serde_json::to_value(ProxyHubConfig::default()).unwrap();
+        invalid_value["globalProxy"]["protocol"] = serde_json::json!("DO_NOT_REPORT");
+        let invalid_value = serde_json::to_vec(&invalid_value).unwrap();
+        for (raw, reason) in [
+            (b"{".as_slice(), "JSON"),
+            (&[0xfb, 0xff], "无法读取"),
+            (br#"{"schemaVersion": 50, "differentFields": true}"#, "配置版本"),
+            (&invalid_value, "JSON"),
+        ] {
+            fs::write(&path, raw).unwrap();
+            let mut session = session_at(&path);
+            let err = session.ready().unwrap_err();
+            assert!(err.contains(reason));
+            assert!(!err.contains("DO_NOT_REPORT"));
+            assert_eq!(session.commit(ProxyHubConfig::default()).unwrap_err(), err);
+
+            assert_eq!(
+                session
+                    .read_or_retry_with(|| load_config_at(path.clone()))
+                    .unwrap_err(),
+                err
+            );
+            assert_eq!(fs::read(&path).unwrap(), raw);
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn recovery_after_file_is_restored_or_moved_aside() {
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        fs::write(&path, b"damaged").unwrap();
+        let mut session = session_at(&path);
+        assert!(session.ready().is_err());
+
+        let mut restored = ProxyHubConfig::default();
+        restored.schema_version = 0;
+        restored.global_proxy.port = 8101;
+        let original = serde_json::to_vec(&restored).unwrap();
+        fs::write(&path, &original).unwrap();
+
+        assert!(session.commit(ProxyHubConfig::default()).is_err());
+        let live = session
+            .read_or_retry_with(|| load_config_at(path.clone()))
+            .unwrap();
+        assert_eq!(live.global_proxy.port, 8101);
+        assert_eq!(live.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(fs::read(&path).unwrap(), original); // migration only in memory
+
+        fs::write(&path, b"damaged again").unwrap();
+        let mut session = session_at(&path);
+        let backup = dir.0.join("retained-manually.json");
+        fs::rename(&path, &backup).unwrap();
+        let live = session
+            .read_or_retry_with(|| load_config_at(path.clone()))
+            .unwrap();
+        assert_eq!(live.global_proxy.port, 7897);
+        assert!(!path.exists());
+        session.commit(live).unwrap();
+        assert!(path.exists());
+        assert_eq!(fs::read(backup).unwrap(), b"damaged again");
+    }
+
+    #[test]
+    fn first_save_never_overwrites_a_config_that_appeared_after_startup() {
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        let mut session = session_at(&path);
+        assert!(session.ready().is_ok());
+        assert!(!path.exists());
+
+        let mut restored = ProxyHubConfig::default();
+        restored.global_proxy.port = 8101;
+        let original = serde_json::to_vec(&restored).unwrap();
+        fs::write(&path, &original).unwrap();
+        assert!(session.commit(ProxyHubConfig::default()).is_err());
+        assert!(session.ready().is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        assert_eq!(
+            session
+                .read_or_retry_with(|| load_config_at(path.clone()))
+                .unwrap()
+                .global_proxy.port,
+            8101
+        );
+    }
+
+    #[test]
+    fn existing_directory_is_not_treated_as_missing_config() {
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        fs::create_dir(&path).unwrap();
+        let mut session = session_at(&path);
+        assert!(session.ready().unwrap_err().contains("无法读取"));
+        assert!(session.commit(ProxyHubConfig::default()).is_err());
+        assert!(path.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_link_is_not_treated_as_missing_config() {
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        let missing_target = dir.0.join("missing.json");
+        std::os::unix::fs::symlink(&missing_target, &path).unwrap();
+        let mut session = session_at(&path);
+        assert!(session.ready().unwrap_err().contains("无法读取"));
+        assert!(session.commit(ProxyHubConfig::default()).is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), missing_target);
+        assert!(!missing_target.exists());
+    }
 
     #[test]
     fn test_proxy_url_formatting() {
@@ -359,6 +681,27 @@ mod tests {
         let sanitized = sanitize_config_for_export(&cfg);
         assert_eq!(sanitized.global_proxy.password, "***REDACTED***");
         assert_eq!(sanitized.clash.secret, "***REDACTED***");
+    }
+
+    #[test]
+    fn import_rejects_future_schema_and_ambiguous_app_ids() {
+        let mut cfg = ProxyHubConfig::default();
+        cfg.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        let raw = export_config_json(&cfg, false).unwrap();
+        assert!(import_config_json(&raw).unwrap_err().contains("配置版本"));
+
+        cfg.schema_version = 0;
+        let raw = export_config_json(&cfg, false).unwrap();
+        assert_eq!(
+            import_config_json(&raw).unwrap().schema_version,
+            CURRENT_SCHEMA_VERSION
+        );
+        cfg.apps.push(cfg.apps[0].clone());
+        let raw = export_config_json(&cfg, false).unwrap();
+        assert!(import_config_json(&raw).unwrap_err().contains("重复"));
+        cfg.apps[0].id = " ".into();
+        let raw = export_config_json(&cfg, false).unwrap();
+        assert!(import_config_json(&raw).unwrap_err().contains("不能为空"));
     }
 
     #[test]

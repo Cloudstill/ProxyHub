@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { api, isTauriRuntime } from "../api/tauri";
+import { cloneAppProfile, exportPreviewConfig, importPreviewConfig } from "../config";
 import type {
   AppProfile,
   AppRuntimeStatus,
@@ -10,6 +11,7 @@ import type {
   DiagnosticReport,
   DiscoveredAppResult,
   GlobalProxyConfig,
+  LaunchConflictChoice,
   LaunchResult,
   LogAnalysisResult,
   ProxyHubConfig,
@@ -164,7 +166,9 @@ const FALLBACK_MOCK_CONFIG: ProxyHubConfig = {
 export const useProxyHubStore = defineStore("proxyhub", () => {
   const config = ref<ProxyHubConfig>(structuredClone(FALLBACK_MOCK_CONFIG));
   const configPath = ref<string>("");
-  const loading = ref(false);
+  const startupPhase = ref<"idle" | "loading" | "failed" | "retrying" | "ready">(
+    isTauriRuntime() ? "idle" : "ready"
+  );
   const scanning = ref(false);
   const probingPorts = ref(false);
   const runningDiagnostics = ref(false);
@@ -172,7 +176,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
 
   const discoveryMap = ref<Record<string, DiscoveredAppResult>>({});
   const runtimeMap = ref<Record<string, AppRuntimeStatus>>({});
-  const systemProxy = ref<SystemProxyInfo>({ enabled: false, server: null, bypass: null });
+  const systemProxy = ref<SystemProxyInfo | null>(null);
   const detectedPorts = ref<DetectedProxyPort[]>([]);
   const clashStatus = ref<ClashStatus | null>(null);
   const diagnosticReport = ref<DiagnosticReport | null>(null);
@@ -210,48 +214,74 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     toasts.value = toasts.value.filter((t) => t.id !== id);
   }
 
-  async function initialize() {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    loading.value = true;
-    try {
-      const [cfg, cfgPath, sysProxy] = await Promise.all([
-        api.getConfig(),
-        api.getConfigPath(),
-        api.getSystemProxy(),
-      ]);
-      config.value = cfg;
-      configPath.value = cfgPath;
-      systemProxy.value = sysProxy;
+  // The native lock orders disk commits, not delivery of full-config IPC replies.
+  // Apply every native config snapshot in the same lane as its source operation.
+  // Never carry a rejected save into the next task; independent probes stay parallel.
+  let configTail: Promise<void> = Promise.resolve();
 
-      // Kick off background probes in parallel
-      void Promise.all([
-        scanApps(true, true),
-        refreshRuntimeStatuses(),
-        detectPorts(true),
-        cfg.clash.enabled ? refreshClashStatus(true) : Promise.resolve(),
-      ]);
-    } catch (err) {
-      notify("error", `初始化失败: ${String(err)}`);
-    } finally {
-      loading.value = false;
+  function inConfigOrder<T>(task: () => Promise<T>): Promise<T> {
+    const result = configTail.then(task);
+    configTail = result.then(() => {}, () => {});
+    return result;
+  }
+
+  function acceptConfig(write: () => Promise<ProxyHubConfig>) {
+    return inConfigOrder(async () => {
+      if (startupPhase.value !== "ready") throw new Error("请先恢复本地配置");
+      const committed = await write();
+      config.value = committed;
+      return committed;
+    });
+  }
+
+  async function initialize(): Promise<boolean> {
+    if (startupPhase.value === "ready") return true;
+    if (startupPhase.value === "loading" || startupPhase.value === "retrying") return false;
+    startupPhase.value = startupPhase.value === "failed" ? "retrying" : "loading";
+
+    // The path aids recovery even if the config read fails. The system-proxy probe
+    // is optional and must not prevent a valid config from unlocking the workspace.
+    void api.getConfigPath().then(path => { configPath.value = path; }).catch(() => {});
+    let cfg: ProxyHubConfig;
+    try {
+      cfg = await inConfigOrder(api.getConfig);
+    } catch {
+      // IPC errors can contain excerpts of the config, potentially including secrets.
+      // Keep an actionable recovery state instead of showing raw text or preview data.
+      startupPhase.value = "failed";
+      return false;
     }
+
+    config.value = cfg;
+    startupPhase.value = "ready";
+    // The apply-path scan can write to disk and must run only after a successful read.
+    void Promise.all([
+      scanApps(true, true),
+      refreshRuntimeStatuses(),
+      detectPorts(true),
+      cfg.clash.enabled ? refreshClashStatus(true) : Promise.resolve(),
+    ]);
+    return true;
   }
 
   async function scanApps(applyDetectedPaths = true, silent = false) {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || startupPhase.value !== "ready") return;
     scanning.value = true;
     try {
-      const results = await api.scanInstalledApps(applyDetectedPaths);
+      const results = applyDetectedPaths
+        ? await inConfigOrder(async () => {
+            const found = await api.scanInstalledApps(true);
+            // This command can persist detected paths. Keep its follow-up read
+            // inside the same operation so it cannot undo a later save/import.
+            config.value = await api.getConfig();
+            return found;
+          })
+        : await api.scanInstalledApps(false);
       const next: Record<string, DiscoveredAppResult> = {};
       for (const r of results) {
         next[r.appId] = r;
       }
       discoveryMap.value = next;
-      if (applyDetectedPaths) {
-        config.value = await api.getConfig();
-      }
       const foundCount = results.filter((r) => r.installed).length;
       if (!silent) {
         notify("success", `扫描完成：检测到 ${foundCount} 个已安装 AI 工具`);
@@ -284,7 +314,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return;
     }
     try {
-      config.value = await api.updateGlobalProxy(nextProxy);
+      await acceptConfig(() => api.updateGlobalProxy(nextProxy));
       notify("success", `默认代理已更新为 ${nextProxy.host}:${nextProxy.port}`);
       void detectPorts(true);
     } catch (err) {
@@ -299,7 +329,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return;
     }
     try {
-      config.value = await api.updateClashConfig(nextClash);
+      await acceptConfig(() => api.updateClashConfig(nextClash));
       notify("success", "已保存 Clash 联动配置");
       if (nextClash.enabled) {
         await refreshClashStatus(false);
@@ -315,48 +345,60 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return;
     }
     try {
-      config.value = await api.updatePreferences(prefs);
+      await acceptConfig(() => api.updatePreferences(prefs));
       notify("success", "偏好设置已保存");
     } catch (err) {
       notify("error", `保存偏好失败: ${String(err)}`);
     }
   }
 
-  async function upsertApp(app: AppProfile) {
+  let nextPreviewAppNumber = 1;
+
+  async function upsertApp(app: AppProfile): Promise<boolean> {
     if (!isTauriRuntime()) {
-      const idx = config.value.apps.findIndex((a) => a.id === app.id);
-      if (idx >= 0) {
-        config.value.apps[idx] = structuredClone(app);
-      } else {
-        config.value.apps.push(structuredClone(app));
+      const draft = cloneAppProfile(app);
+      if (!draft.id.trim()) {
+        do {
+          draft.id = `preview-app-${nextPreviewAppNumber++}`;
+        } while (config.value.apps.some((existing) => existing.id === draft.id));
       }
-      notify("success", `已保存 ${app.name}`);
-      return;
+      const idx = config.value.apps.findIndex((existing) => existing.id === draft.id);
+      if (idx >= 0) {
+        config.value.apps[idx] = draft;
+      } else {
+        config.value.apps.push(draft);
+      }
+      notify("success", `已保存 ${draft.name}`);
+      return true;
     }
     try {
-      config.value = await api.upsertApp(app);
+      await acceptConfig(() => api.upsertApp(app));
       notify("success", `已保存 ${app.name} 配置`);
-      await Promise.all([scanApps(false, true), refreshRuntimeStatuses()]);
+      void Promise.all([scanApps(false, true), refreshRuntimeStatuses()]);
+      return true;
     } catch (err) {
       notify("error", `保存应用失败: ${String(err)}`);
+      return false;
     }
   }
 
-  async function deleteApp(appId: string, name: string) {
+  async function deleteApp(appId: string, name: string): Promise<boolean> {
     if (!isTauriRuntime()) {
       config.value.apps = config.value.apps.filter((a) => a.id !== appId);
       notify("info", `已删除 ${name}`);
-      return;
+      return true;
     }
     try {
-      config.value = await api.deleteApp(appId);
+      await acceptConfig(() => api.deleteApp(appId));
       notify("info", `已删除 ${name}`);
+      return true;
     } catch (err) {
       notify("error", `删除失败: ${String(err)}`);
+      return false;
     }
   }
 
-  async function launchApp(appId: string, forceRestart = false): Promise<LaunchResult> {
+  async function launchApp(appId: string, choice: LaunchConflictChoice = "check"): Promise<LaunchResult> {
     if (!isTauriRuntime()) {
       const res: LaunchResult = {
         status: "launched",
@@ -369,7 +411,9 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return res;
     }
     try {
-      const result = await api.launchConfiguredApp(appId, forceRestart);
+      // Launch with the settings committed by earlier clicks, not a stale proxy.
+      await configTail;
+      const result = await api.launchConfiguredApp(appId, choice);
       if (result.status === "launched") {
         notify("success", result.message);
         setTimeout(() => void refreshRuntimeStatuses(), 800);
@@ -460,19 +504,25 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     }
   }
 
+  let latestDiagnosticRun = 0;
+
   async function runDiagnostics(appId: string | null) {
     if (!isTauriRuntime()) {
       notify("info", "请在桌面客户端中运行真实网络诊断");
       return;
     }
+    const run = ++latestDiagnosticRun;
     runningDiagnostics.value = true;
+    diagnosticReport.value = null;
     try {
-      diagnosticReport.value = await api.runDiagnostics(appId);
+      const result = await api.runDiagnostics(appId);
+      if (run !== latestDiagnosticRun) return;
+      diagnosticReport.value = result;
       notify("success", "网络分层诊断已完成");
     } catch (err) {
-      notify("error", `网络诊断失败: ${String(err)}`);
+      if (run === latestDiagnosticRun) notify("error", `网络诊断失败: ${String(err)}`);
     } finally {
-      runningDiagnostics.value = false;
+      if (run === latestDiagnosticRun) runningDiagnostics.value = false;
     }
   }
 
@@ -494,19 +544,20 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
 
   async function getExportJson(sanitize = true): Promise<string> {
     if (!isTauriRuntime()) {
-      return JSON.stringify(config.value, null, 2);
+      return exportPreviewConfig(config.value, sanitize);
     }
-    return api.exportConfigString(sanitize);
+    return inConfigOrder(() => api.exportConfigString(sanitize));
   }
 
   async function importConfigFromString(raw: string) {
-    if (!isTauriRuntime()) {
-      config.value = JSON.parse(raw) as ProxyHubConfig;
-      notify("success", "配置已导入（预览模式）");
-      return;
-    }
     try {
-      config.value = await api.importConfigString(raw);
+      if (!isTauriRuntime()) {
+        const imported = importPreviewConfig(raw);
+        config.value = imported;
+        notify("success", "配置已导入（预览模式）");
+        return;
+      }
+      await acceptConfig(() => api.importConfigString(raw));
       notify("success", "配置已成功导入并保存");
       await Promise.all([scanApps(false, true), refreshRuntimeStatuses()]);
     } catch (err) {
@@ -517,7 +568,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
   return {
     config,
     configPath,
-    loading,
+    startupPhase,
     scanning,
     probingPorts,
     runningDiagnostics,

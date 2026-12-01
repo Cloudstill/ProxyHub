@@ -32,7 +32,8 @@ watch(
       selectedAppId.value = val;
       void handleRunDiagnostics();
     }
-  }
+  },
+  { immediate: true }
 );
 
 async function handleRunDiagnostics() {

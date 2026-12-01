@@ -12,7 +12,7 @@ ProxyHub 是一个位于 **AI 应用** 与 **本地代理软件（Clash Verge / 
 
 ## 本地开发
 
-环境要求：Rust >= 1.77、Node.js >= 20、pnpm >= 9（Windows 需安装 WebView2 Runtime 与 MSVC Build Tools）。
+环境要求：当前稳定版 Rust（使用仓库锁文件）、Node.js 22、pnpm 10（Windows 需安装 WebView2 Runtime 与 MSVC Build Tools）。
 
 ```bash
 # 安装前端依赖
@@ -24,11 +24,19 @@ pnpm tauri dev
 # 仅检查前端类型并构建
 pnpm build
 
-# 运行 Rust 单元测试
-cargo test --manifest-path src-tauri/Cargo.toml
+# 运行 Rust 单元测试（先完成上面的前端构建）
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-# 构建桌面安装包
-pnpm tauri build
+# 运行 Chromium 渲染层回归测试
+pnpm exec playwright install chromium
+pnpm test:renderer
+
+# 构建用于内部验收的未签名 Windows NSIS 安装包
+pnpm tauri build --ci --bundles nsis --no-sign -- --locked
 ```
+
+渲染层测试会构建新产物，并在 Chromium 中验证代理模式切换、脱敏预览和诊断入口。
+其中诊断测试只模拟 Tauri IPC，不访问外部网络，不代表 Windows 客户端实机验证。
+CI 另在 Windows 上运行原生 Rust 测试并产出未签名的 NSIS 验收包。发布前请完成 [Windows 发布验收清单](./docs/release-checklist.md)。
 
 更多架构设计与路线图请参见 [PLAN.md](./PLAN.md)。

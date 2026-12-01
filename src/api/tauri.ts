@@ -10,6 +10,7 @@ import type {
   DiagnosticReport,
   DiscoveredAppResult,
   GlobalProxyConfig,
+  LaunchConflictChoice,
   LaunchResult,
   LogAnalysisResult,
   ProxyHubConfig,
@@ -35,8 +36,12 @@ export const api = {
   scanInstalledApps: (applyDetectedPaths: boolean) =>
     invoke<DiscoveredAppResult[]>("scan_installed_apps", { applyDetectedPaths }),
   getRuntimeStatuses: () => invoke<AppRuntimeStatus[]>("get_runtime_statuses"),
-  launchConfiguredApp: (appId: string, forceRestart: boolean) =>
-    invoke<LaunchResult>("launch_configured_app", { appId, forceRestart }),
+  launchConfiguredApp: (appId: string, choice: LaunchConflictChoice) =>
+    invoke<LaunchResult>("launch_configured_app", {
+      appId,
+      forceRestart: choice === "restart",
+      allowExisting: choice === "keep-existing",
+    }),
   stopRunningApp: (appId: string) => invoke<number>("stop_running_app", { appId }),
   generateAppShortcut: (appId: string) =>
     invoke<ArtifactCreatedResult>("generate_app_shortcut", { appId }),

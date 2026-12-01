@@ -77,6 +77,8 @@ export interface AppRuntimeStatus {
   instances: ProcessInstance[];
 }
 
+export type LaunchConflictChoice = "check" | "keep-existing" | "restart";
+
 export interface LaunchResult {
   status: "launched" | "conflict" | "error";
   message: string;

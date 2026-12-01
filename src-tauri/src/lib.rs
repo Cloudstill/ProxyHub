@@ -14,16 +14,16 @@ use tauri::{
 };
 
 use crate::commands::AppState;
-use crate::config::load_config;
+use crate::config::ConfigSession;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let initial_config = load_config().unwrap_or_default();
+    let config = ConfigSession::start();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
-            config: Mutex::new(initial_config),
+            config: Mutex::new(config),
         })
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "打开 ProxyHub", true, None::<&str>)?;
@@ -75,7 +75,8 @@ pub fn run() {
                     .state::<AppState>()
                     .config
                     .lock()
-                    .map(|c| c.preferences.minimize_to_tray)
+                    .ok()
+                    .and_then(|c| c.ready().ok().map(|cfg| cfg.preferences.minimize_to_tray))
                     .unwrap_or(false);
                 if minimize {
                     let _ = window.hide();

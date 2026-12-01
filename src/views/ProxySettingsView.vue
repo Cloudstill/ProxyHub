@@ -15,7 +15,7 @@ import type { ProxyProtocol } from "../types";
 
 const store = useProxyHubStore();
 
-const proxyForm = reactive({
+const readProxy = () => ({
   protocol: store.config.globalProxy.protocol as ProxyProtocol,
   host: store.config.globalProxy.host,
   port: store.config.globalProxy.port,
@@ -24,38 +24,40 @@ const proxyForm = reactive({
   noProxyText: store.config.globalProxy.noProxy.join(", "),
 });
 
-const clashForm = reactive({
+const readClash = () => ({
   enabled: store.config.clash.enabled,
   controllerUrl: store.config.clash.controllerUrl,
   secret: store.config.clash.secret,
 });
 
-const prefForm = reactive({
+const readPreferences = () => ({
   minimizeToTray: store.config.preferences.minimizeToTray,
   warnOnStaleProcess: store.config.preferences.warnOnStaleProcess,
 });
 
-watch(
-  () => store.config,
-  (cfg) => {
-    proxyForm.protocol = cfg.globalProxy.protocol;
-    proxyForm.host = cfg.globalProxy.host;
-    proxyForm.port = cfg.globalProxy.port;
-    proxyForm.username = cfg.globalProxy.username;
-    proxyForm.password = cfg.globalProxy.password;
-    proxyForm.noProxyText = cfg.globalProxy.noProxy.join(", ");
+function bindDraft<T extends object>(read: () => T) {
+  const form = reactive(read()) as T;
+  watch(read, (next, previous) => {
+    // Update a field from the committed config only if the user has not edited it.
+    for (const key of Object.keys(next) as (keyof T)[]) {
+      if (Object.is(form[key], previous[key])) form[key] = next[key];
+    }
+  });
+  return form;
+}
 
-    clashForm.enabled = cfg.clash.enabled;
-    clashForm.controllerUrl = cfg.clash.controllerUrl;
-    clashForm.secret = cfg.clash.secret;
-
-    prefForm.minimizeToTray = cfg.preferences.minimizeToTray;
-    prefForm.warnOnStaleProcess = cfg.preferences.warnOnStaleProcess;
-  },
-  { deep: true }
-);
+const proxyForm = bindDraft(readProxy);
+const clashForm = bindDraft(readClash);
+const prefForm = bindDraft(readPreferences);
 
 async function submitGlobalProxy() {
+  const host = proxyForm.host.trim();
+  const port = Number(proxyForm.port);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    store.notify("error", "请输入代理主机和 1–65535 的整数端口");
+    return;
+  }
+
   const noProxy = proxyForm.noProxyText
     .split(/[,，\s]+/)
     .map((s) => s.trim())
@@ -63,8 +65,8 @@ async function submitGlobalProxy() {
 
   await store.saveGlobalProxy({
     protocol: proxyForm.protocol,
-    host: proxyForm.host.trim() || "127.0.0.1",
-    port: Number(proxyForm.port) || 7897,
+    host,
+    port,
     username: proxyForm.username.trim(),
     password: proxyForm.password,
     noProxy,
@@ -216,9 +218,9 @@ async function submitPreferences() {
           <span class="text-slate-600">Windows 系统代理状态（只读检测，ProxyHub 不会修改）</span>
           <span
             class="font-mono font-semibold"
-            :class="store.systemProxy.enabled ? 'text-emerald-700' : 'text-slate-400'"
+            :class="store.systemProxy?.enabled ? 'text-emerald-700' : 'text-slate-400'"
           >
-            {{ store.systemProxy.enabled ? store.systemProxy.server || "已启用" : "未启用" }}
+            {{ store.systemProxy?.enabled ? store.systemProxy.server || "已启用" : (store.systemProxy || !store.isDesktop ? "未启用" : "状态未知") }}
           </span>
         </div>
 

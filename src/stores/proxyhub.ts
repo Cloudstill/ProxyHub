@@ -11,6 +11,7 @@ import type {
   DiagnosticReport,
   DiscoveredAppResult,
   GlobalProxyConfig,
+  LaunchConflictChoice,
   LaunchResult,
   LogAnalysisResult,
   ProxyHubConfig,
@@ -392,7 +393,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     }
   }
 
-  async function launchApp(appId: string, forceRestart = false): Promise<LaunchResult> {
+  async function launchApp(appId: string, choice: LaunchConflictChoice = "check"): Promise<LaunchResult> {
     if (!isTauriRuntime()) {
       const res: LaunchResult = {
         status: "launched",
@@ -405,7 +406,9 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
       return res;
     }
     try {
-      const result = await api.launchConfiguredApp(appId, forceRestart);
+      // Launch with the settings committed by earlier clicks, not a stale proxy.
+      await configTail;
+      const result = await api.launchConfiguredApp(appId, choice);
       if (result.status === "launched") {
         notify("success", result.message);
         setTimeout(() => void refreshRuntimeStatuses(), 800);

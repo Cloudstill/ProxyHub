@@ -146,8 +146,8 @@ async function quickSwitchMode(app: AppProfile, nextMode: ProxyMode) {
   await store.upsertApp(updated);
 }
 
-async function handleLaunch(app: AppProfile, forceRestart = false) {
-  const res = await store.launchApp(app.id, forceRestart);
+async function handleLaunch(app: AppProfile) {
+  const res = await store.launchApp(app.id);
   if (res.status === "conflict") {
     conflictState.value = {
       open: true,
@@ -162,23 +162,13 @@ async function handleLaunch(app: AppProfile, forceRestart = false) {
 async function handleConflictForceRestart() {
   const id = conflictState.value.appId;
   conflictState.value.open = false;
-  await store.launchApp(id, true);
+  await store.launchApp(id, "restart");
 }
 
 async function handleConflictLaunchAnyway() {
   const id = conflictState.value.appId;
-  const app = store.config.apps.find((a) => a.id === id);
   conflictState.value.open = false;
-  if (!app) return;
-  // Temporarily bypass warning by launching directly if user explicitly chose so
-  const saved = store.config.preferences.warnOnStaleProcess;
-  if (saved) {
-    await store.savePreferences({ ...store.config.preferences, warnOnStaleProcess: false });
-    await store.launchApp(id, false);
-    await store.savePreferences({ ...store.config.preferences, warnOnStaleProcess: true });
-  } else {
-    await store.launchApp(id, false);
-  }
+  await store.launchApp(id, "keep-existing");
 }
 
 async function handleImportConfig() {
@@ -386,7 +376,7 @@ async function handlePreviewImport(event: Event) {
             <button
               type="button"
               class="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-600 transition-colors"
-              @click="handleLaunch(app, false)"
+              @click="handleLaunch(app)"
             >
               <Terminal v-if="app.kind === 'cli'" class="h-3.5 w-3.5" />
               <Play v-else class="h-3.5 w-3.5" />

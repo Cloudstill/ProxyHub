@@ -15,7 +15,8 @@ use crate::diagnostics::{
 use crate::discovery::{discover_apps, read_system_proxy, DiscoveredAppResult, SystemProxyInfo};
 use crate::launcher::{
     create_cli_shim, create_desktop_shortcut, get_all_runtime_statuses, launch_app,
-    terminate_app_processes, AppRuntimeStatus, ArtifactCreatedResult, LaunchResult,
+    terminate_app_processes, AppRuntimeStatus, ArtifactCreatedResult, ExistingProcessAction,
+    LaunchResult,
 };
 
 pub struct AppState {
@@ -159,6 +160,8 @@ pub fn launch_configured_app(
     state: State<'_, AppState>,
     app_id: String,
     force_restart: bool,
+    // Optional so callers predating the one-shot choice retain their normal warning.
+    allow_existing: Option<bool>,
 ) -> Result<LaunchResult, String> {
     let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
     let app = guard
@@ -166,12 +169,12 @@ pub fn launch_configured_app(
         .iter()
         .find(|a| a.id == app_id)
         .ok_or_else(|| format!("未找到应用：{app_id}"))?;
-    launch_app(
-        app,
-        &guard.global_proxy,
+    let existing = ExistingProcessAction::for_request(
         force_restart,
+        allow_existing,
         guard.preferences.warn_on_stale_process,
-    )
+    )?;
+    launch_app(app, &guard.global_proxy, existing)
 }
 
 #[tauri::command]

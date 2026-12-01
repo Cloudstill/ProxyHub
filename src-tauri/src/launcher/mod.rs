@@ -1,3 +1,6 @@
+mod conflict;
+pub use conflict::ExistingProcessAction;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -237,8 +240,7 @@ pub fn terminate_app_processes(app: &AppProfile) -> Result<usize, String> {
 pub fn launch_app(
     app: &AppProfile,
     global: &GlobalProxyConfig,
-    force_restart: bool,
-    warn_on_stale: bool,
+    existing: ExistingProcessAction,
 ) -> Result<LaunchResult, String> {
     let plan = build_launch_plan(app, global);
 
@@ -264,9 +266,9 @@ pub fn launch_app(
 
         let running = find_running_processes(app);
         if !running.is_empty() {
-            if force_restart {
+            if existing == ExistingProcessAction::Restart {
                 terminate_app_processes(app)?;
-            } else if warn_on_stale && app.single_instance_warning {
+            } else if existing == ExistingProcessAction::Warn && app.single_instance_warning {
                 return Ok(LaunchResult {
                     status: "conflict".to_string(),
                     message: format!(

@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::clash::{fetch_clash_status, ClashStatus};
 use crate::config::{
-    config_file_path, export_config_json, import_config_json, save_config, AppProfile,
+    commit_config, config_file_path, export_config_json, import_config_json, save_config, AppProfile,
     ClashConfig, GlobalProxyConfig, ProxyHubConfig, UiPreferences,
 };
 use crate::diagnostics::{
@@ -45,9 +45,9 @@ pub fn update_global_proxy(
         return Err("代理端口必须大于 0".to_string());
     }
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    guard.global_proxy = global_proxy;
-    save_config(&guard)?;
-    Ok(guard.clone())
+    let mut next = guard.clone();
+    next.global_proxy = global_proxy;
+    commit_config(&mut guard, next, save_config)
 }
 
 #[tauri::command]
@@ -56,9 +56,9 @@ pub fn update_clash_config(
     clash: ClashConfig,
 ) -> Result<ProxyHubConfig, String> {
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    guard.clash = clash;
-    save_config(&guard)?;
-    Ok(guard.clone())
+    let mut next = guard.clone();
+    next.clash = clash;
+    commit_config(&mut guard, next, save_config)
 }
 
 #[tauri::command]
@@ -67,9 +67,9 @@ pub fn update_preferences(
     preferences: UiPreferences,
 ) -> Result<ProxyHubConfig, String> {
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    guard.preferences = preferences;
-    save_config(&guard)?;
-    Ok(guard.clone())
+    let mut next = guard.clone();
+    next.preferences = preferences;
+    commit_config(&mut guard, next, save_config)
 }
 
 #[tauri::command]
@@ -94,13 +94,13 @@ pub fn upsert_app(
     }
 
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    if let Some(existing) = guard.apps.iter_mut().find(|a| a.id == app.id) {
+    let mut next = guard.clone();
+    if let Some(existing) = next.apps.iter_mut().find(|a| a.id == app.id) {
         *existing = app;
     } else {
-        guard.apps.push(app);
+        next.apps.push(app);
     }
-    save_config(&guard)?;
-    Ok(guard.clone())
+    commit_config(&mut guard, next, save_config)
 }
 
 #[tauri::command]
@@ -109,9 +109,9 @@ pub fn delete_app(
     app_id: String,
 ) -> Result<ProxyHubConfig, String> {
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    guard.apps.retain(|a| a.id != app_id);
-    save_config(&guard)?;
-    Ok(guard.clone())
+    let mut next = guard.clone();
+    next.apps.retain(|a| a.id != app_id);
+    commit_config(&mut guard, next, save_config)
 }
 
 #[tauri::command]
@@ -122,10 +122,11 @@ pub fn scan_installed_apps(
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
     let results = discover_apps(&guard.apps);
     if apply_detected_paths {
+        let mut next = guard.clone();
         let mut changed = false;
         for res in &results {
             if let Some(detected) = &res.detected_path {
-                if let Some(app) = guard.apps.iter_mut().find(|a| a.id == res.app_id) {
+                if let Some(app) = next.apps.iter_mut().find(|a| a.id == res.app_id) {
                     if app.executable_path.trim().is_empty() {
                         app.executable_path = detected.clone();
                         changed = true;
@@ -134,7 +135,7 @@ pub fn scan_installed_apps(
             }
         }
         if changed {
-            save_config(&guard)?;
+            commit_config(&mut guard, next, save_config)?;
         }
     }
     Ok(results)
@@ -144,8 +145,13 @@ pub fn scan_installed_apps(
 pub fn get_runtime_statuses(
     state: State<'_, AppState>,
 ) -> Result<Vec<AppRuntimeStatus>, String> {
-    let guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    Ok(get_all_runtime_statuses(&guard.apps))
+    let apps = state
+        .config
+        .lock()
+        .map_err(|_| "配置锁异常".to_string())?
+        .apps
+        .clone();
+    Ok(get_all_runtime_statuses(&apps))
 }
 
 #[tauri::command]
@@ -269,9 +275,7 @@ pub fn import_config_string(
 ) -> Result<ProxyHubConfig, String> {
     let parsed = import_config_json(&json_content)?;
     let mut guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    *guard = parsed.clone();
-    save_config(&guard)?;
-    Ok(parsed)
+    commit_config(&mut guard, parsed, save_config)
 }
 
 #[tauri::command]

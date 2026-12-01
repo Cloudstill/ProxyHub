@@ -720,7 +720,11 @@ fn extract_matching_line(log_text: &str, keywords: &[&str]) -> String {
         if keywords.iter().any(|k| low.contains(k)) {
             let trimmed = line.trim();
             if trimmed.len() > 180 {
-                return format!("{}...", &trimmed[..180]);
+                let mut end = 180;
+                while !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return format!("{}...", &trimmed[..end]);
             }
             return trimmed.to_string();
         }
@@ -758,6 +762,17 @@ mod tests {
         let res = analyze_error_log(sample, &cfg);
         assert!(res.hits.iter().any(|h| h.rule_id == "eof-reset"));
         assert!(res.hits.iter().any(|h| h.rule_id == "tls-handshake"));
+    }
+
+    #[test]
+    fn log_snippet_truncates_at_utf8_boundary() {
+        let line = format!("EOF {}异常", "测".repeat(60));
+        let snippet = extract_matching_line(&line, &["eof"]);
+        assert!(snippet.starts_with("EOF "));
+        assert!(snippet.ends_with("..."));
+        assert!(snippet.len() <= 183);
+        assert_eq!(snippet, format!("EOF {}...", "测".repeat(58)));
+        assert_eq!(extract_matching_line("EOF short", &["eof"]), "EOF short");
     }
 
     #[test]

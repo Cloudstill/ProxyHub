@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use sysinfo::{Pid, Signal, System};
+use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, Signal, System, UpdateKind};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -139,15 +139,21 @@ pub fn build_launch_plan(app: &AppProfile, global: &GlobalProxyConfig) -> Launch
     }
 }
 
+fn process_snapshot() -> System {
+    System::new_with_specifics(
+        RefreshKind::new().with_processes(
+            ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+        ),
+    )
+}
+
 pub fn find_running_processes(app: &AppProfile) -> Vec<ProcessInstance> {
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let sys = process_snapshot();
     collect_matching_processes(&sys, app)
 }
 
 pub fn get_all_runtime_statuses(apps: &[AppProfile]) -> Vec<AppRuntimeStatus> {
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let sys = process_snapshot();
 
     apps.iter()
         .map(|app| {
@@ -209,8 +215,7 @@ fn collect_matching_processes(sys: &System, app: &AppProfile) -> Vec<ProcessInst
 }
 
 pub fn terminate_app_processes(app: &AppProfile) -> Result<usize, String> {
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let sys = process_snapshot();
     let running = collect_matching_processes(&sys, app);
     let mut terminated = 0;
 
@@ -638,6 +643,24 @@ fn sanitize_filename(input: &str) -> String {
 mod tests {
     use super::*;
     use crate::adapters::default_builtin_apps;
+
+    #[test]
+    fn process_only_snapshot_retains_path_and_current_process() {
+        let current = std::env::current_exe().unwrap();
+        let mut app = default_builtin_apps().remove(0);
+        app.process_names.clear();
+        app.executable_path = current.to_string_lossy().into_owned();
+
+        let statuses = get_all_runtime_statuses(&[app]);
+        assert_eq!(statuses.len(), 1);
+        let found = statuses[0]
+            .instances
+            .iter()
+            .find(|process| process.pid == std::process::id())
+            .unwrap();
+        assert!(statuses[0].running);
+        assert!(!found.exe_path.is_empty());
+    }
 
     #[test]
     fn test_launch_plan_modes() {

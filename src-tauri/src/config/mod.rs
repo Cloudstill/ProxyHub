@@ -2,7 +2,9 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
 use url::Url;
 
 use crate::adapters::default_builtin_apps;
@@ -286,11 +288,42 @@ pub fn load_config() -> Result<ProxyHubConfig, String> {
 }
 
 pub fn save_config(cfg: &ProxyHubConfig) -> Result<(), String> {
-    let path = config_file_path()?;
+    save_config_at(&config_file_path()?, cfg)
+}
+
+fn save_config_at(path: &Path, cfg: &ProxyHubConfig) -> Result<(), String> {
     let content =
-        serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
-    fs::write(&path, content).map_err(|e| format!("保存配置失败: {e}"))?;
+        serde_json::to_vec_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+    let temp_path = path.with_file_name(format!(".config-{}.tmp", Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temp_path)
+        .map_err(|e| format!("保存配置失败: {e}"))?;
+    let result = file.write_all(&content).and_then(|_| file.sync_all());
+    // Close the staging file before replacing the old file on Windows.
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temp_path, path));
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("保存配置失败: {error}"));
+    }
     Ok(())
+}
+
+pub(crate) fn commit_config(
+    current: &mut ProxyHubConfig,
+    next: ProxyHubConfig,
+    persist: impl FnOnce(&ProxyHubConfig) -> Result<(), String>,
+) -> Result<ProxyHubConfig, String> {
+    persist(&next)?;
+    *current = next;
+    Ok(current.clone())
 }
 
 pub fn sanitize_config_for_export(cfg: &ProxyHubConfig) -> ProxyHubConfig {
@@ -338,6 +371,39 @@ pub fn import_config_json(raw: &str) -> Result<ProxyHubConfig, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_save_keeps_the_live_config() {
+        let mut current = ProxyHubConfig::default();
+        let original_port = current.global_proxy.port;
+        let mut candidate = current.clone();
+        candidate.global_proxy.port = 8888;
+        let result = commit_config(&mut current, candidate.clone(), |_| Err("read only".into()));
+        assert!(result.is_err());
+        assert_eq!(current.global_proxy.port, original_port);
+        let saved = commit_config(&mut current, candidate, |_| Ok(())).unwrap();
+        assert_eq!(saved.global_proxy.port, 8888);
+        assert_eq!(current.global_proxy.port, 8888);
+    }
+
+    #[test]
+    fn config_file_replacement_and_staging_cleanup() {
+        let dir = std::env::temp_dir().join(format!("proxyhub-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut cfg = ProxyHubConfig::default();
+        save_config_at(&path, &cfg).unwrap();
+        cfg.global_proxy.port = 8888;
+        save_config_at(&path, &cfg).unwrap();
+        let saved = import_config_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.global_proxy.port, 8888);
+        let blocked = dir.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        assert!(save_config_at(&blocked, &cfg).is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_proxy_url_formatting() {

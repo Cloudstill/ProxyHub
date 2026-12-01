@@ -17,15 +17,21 @@ const sanitize = ref(true);
 const jsonContent = ref("");
 const copied = ref(false);
 
-async function refreshPreview() {
-  jsonContent.value = await store.getExportJson(sanitize.value);
-}
-
 watch(
   () => [props.open, sanitize.value] as const,
-  ([isOpen]) => {
-    if (isOpen) void refreshPreview();
-  }
+  async ([isOpen, redact], _previous, onCleanup) => {
+    let current = true;
+    onCleanup(() => (current = false));
+    jsonContent.value = "";
+    if (!isOpen) return;
+    try {
+      const content = await store.getExportJson(redact);
+      if (current) jsonContent.value = content;
+    } catch (err) {
+      if (current) store.notify("error", `生成导出预览失败: ${String(err)}`);
+    }
+  },
+  { immediate: true }
 );
 
 async function copyJson() {
@@ -98,6 +104,7 @@ async function saveToFile() {
             type="button"
             class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             @click="copyJson"
+            :disabled="!jsonContent"
           >
             <Check v-if="copied" class="h-3.5 w-3.5 text-emerald-600" />
             <Copy v-else class="h-3.5 w-3.5" />
@@ -107,6 +114,7 @@ async function saveToFile() {
             type="button"
             class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700"
             @click="saveToFile"
+            :disabled="!jsonContent"
           >
             <Download class="h-3.5 w-3.5" />
             保存为文件

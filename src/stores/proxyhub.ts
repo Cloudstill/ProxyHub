@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { api, isTauriRuntime } from "../api/tauri";
+import { cloneAppProfile, exportPreviewConfig } from "../config";
 import type {
   AppProfile,
   AppRuntimeStatus,
@@ -326,9 +327,9 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     if (!isTauriRuntime()) {
       const idx = config.value.apps.findIndex((a) => a.id === app.id);
       if (idx >= 0) {
-        config.value.apps[idx] = structuredClone(app);
+        config.value.apps[idx] = cloneAppProfile(app);
       } else {
-        config.value.apps.push(structuredClone(app));
+        config.value.apps.push(cloneAppProfile(app));
       }
       notify("success", `已保存 ${app.name}`);
       return;
@@ -460,19 +461,25 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     }
   }
 
+  let latestDiagnosticRun = 0;
+
   async function runDiagnostics(appId: string | null) {
     if (!isTauriRuntime()) {
       notify("info", "请在桌面客户端中运行真实网络诊断");
       return;
     }
+    const run = ++latestDiagnosticRun;
     runningDiagnostics.value = true;
+    diagnosticReport.value = null;
     try {
-      diagnosticReport.value = await api.runDiagnostics(appId);
+      const result = await api.runDiagnostics(appId);
+      if (run !== latestDiagnosticRun) return;
+      diagnosticReport.value = result;
       notify("success", "网络分层诊断已完成");
     } catch (err) {
-      notify("error", `网络诊断失败: ${String(err)}`);
+      if (run === latestDiagnosticRun) notify("error", `网络诊断失败: ${String(err)}`);
     } finally {
-      runningDiagnostics.value = false;
+      if (run === latestDiagnosticRun) runningDiagnostics.value = false;
     }
   }
 
@@ -494,7 +501,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
 
   async function getExportJson(sanitize = true): Promise<string> {
     if (!isTauriRuntime()) {
-      return JSON.stringify(config.value, null, 2);
+      return exportPreviewConfig(config.value, sanitize);
     }
     return api.exportConfigString(sanitize);
   }

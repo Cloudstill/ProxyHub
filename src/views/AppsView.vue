@@ -17,6 +17,7 @@ import AppEditModal from "../components/AppEditModal.vue";
 import ConflictModal from "../components/ConflictModal.vue";
 import JsonExportModal from "../components/JsonExportModal.vue";
 import { useProxyHubStore } from "../stores/proxyhub";
+import { cloneAppProfile } from "../config";
 import type { AppProfile, ProcessInstance, ProxyMode } from "../types";
 
 const emit = defineEmits<{
@@ -115,12 +116,13 @@ async function handleDeleteApp(id: string, name: string) {
 
 async function quickSwitchMode(app: AppProfile, nextMode: ProxyMode) {
   if (app.proxyMode === nextMode) return;
+  const snapshot = cloneAppProfile(app);
   const updated: AppProfile = {
-    ...structuredClone(app),
+    ...snapshot,
     proxyMode: nextMode,
     customProxy:
       nextMode === "custom"
-        ? app.customProxy ?? {
+        ? snapshot.customProxy ?? {
             protocol: store.config.globalProxy.protocol,
             host: store.config.globalProxy.host,
             port: store.config.globalProxy.port,
@@ -128,7 +130,7 @@ async function quickSwitchMode(app: AppProfile, nextMode: ProxyMode) {
             password: "",
             noProxy: [...store.config.globalProxy.noProxy],
           }
-        : app.customProxy,
+        : snapshot.customProxy,
   };
   await store.upsertApp(updated);
 }

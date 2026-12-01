@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { defineAsyncComponent, onMounted, ref } from "vue";
 import {
   Activity,
   AppWindow,
@@ -12,14 +12,22 @@ import {
 } from "lucide-vue-next";
 import { useProxyHubStore } from "./stores/proxyhub";
 import AppsView from "./views/AppsView.vue";
-import DiagnosticsView from "./views/DiagnosticsView.vue";
-import ProxySettingsView from "./views/ProxySettingsView.vue";
+
+const DiagnosticsView = defineAsyncComponent(() => import("./views/DiagnosticsView.vue"));
+const ProxySettingsView = defineAsyncComponent(() => import("./views/ProxySettingsView.vue"));
 
 type TabId = "apps" | "proxy" | "diagnostics";
 
 const store = useProxyHubStore();
 const activeTab = ref<TabId>("apps");
 const diagnosticsTargetAppId = ref<string | null>(null);
+
+function switchTab(tab: TabId) {
+  if (tab !== activeTab.value) {
+    diagnosticsTargetAppId.value = null;
+    activeTab.value = tab;
+  }
+}
 
 function openDiagnosticsForApp(appId: string) {
   diagnosticsTargetAppId.value = appId;
@@ -78,7 +86,7 @@ onMounted(() => {
                 ? 'bg-white text-indigo-700 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             "
-            @click="activeTab = tab.id as TabId"
+            @click="switchTab(tab.id as TabId)"
           >
             <component :is="tab.icon" class="h-3.5 w-3.5" />
             {{ tab.label }}

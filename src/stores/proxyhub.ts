@@ -166,7 +166,9 @@ const FALLBACK_MOCK_CONFIG: ProxyHubConfig = {
 export const useProxyHubStore = defineStore("proxyhub", () => {
   const config = ref<ProxyHubConfig>(structuredClone(FALLBACK_MOCK_CONFIG));
   const configPath = ref<string>("");
-  const loading = ref(false);
+  const startupPhase = ref<"idle" | "loading" | "failed" | "retrying" | "ready">(
+    isTauriRuntime() ? "idle" : "ready"
+  );
   const scanning = ref(false);
   const probingPorts = ref(false);
   const runningDiagnostics = ref(false);
@@ -174,7 +176,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
 
   const discoveryMap = ref<Record<string, DiscoveredAppResult>>({});
   const runtimeMap = ref<Record<string, AppRuntimeStatus>>({});
-  const systemProxy = ref<SystemProxyInfo>({ enabled: false, server: null, bypass: null });
+  const systemProxy = ref<SystemProxyInfo | null>(null);
   const detectedPorts = ref<DetectedProxyPort[]>([]);
   const clashStatus = ref<ClashStatus | null>(null);
   const diagnosticReport = ref<DiagnosticReport | null>(null);
@@ -223,44 +225,47 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     return result;
   }
 
-  function acceptConfig(readOrWrite: () => Promise<ProxyHubConfig>) {
+  function acceptConfig(write: () => Promise<ProxyHubConfig>) {
     return inConfigOrder(async () => {
-      const committed = await readOrWrite();
+      if (startupPhase.value !== "ready") throw new Error("请先恢复本地配置");
+      const committed = await write();
       config.value = committed;
       return committed;
     });
   }
 
-  async function initialize() {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    loading.value = true;
-    try {
-      const [cfg, cfgPath, sysProxy] = await Promise.all([
-        acceptConfig(api.getConfig),
-        api.getConfigPath(),
-        api.getSystemProxy(),
-      ]);
-      configPath.value = cfgPath;
-      systemProxy.value = sysProxy;
+  async function initialize(): Promise<boolean> {
+    if (startupPhase.value === "ready") return true;
+    if (startupPhase.value === "loading" || startupPhase.value === "retrying") return false;
+    startupPhase.value = startupPhase.value === "failed" ? "retrying" : "loading";
 
-      // Kick off background probes in parallel
-      void Promise.all([
-        scanApps(true, true),
-        refreshRuntimeStatuses(),
-        detectPorts(true),
-        cfg.clash.enabled ? refreshClashStatus(true) : Promise.resolve(),
-      ]);
-    } catch (err) {
-      notify("error", `初始化失败: ${String(err)}`);
-    } finally {
-      loading.value = false;
+    // The path aids recovery even if the config read fails. The system-proxy probe
+    // is optional and must not prevent a valid config from unlocking the workspace.
+    void api.getConfigPath().then(path => { configPath.value = path; }).catch(() => {});
+    let cfg: ProxyHubConfig;
+    try {
+      cfg = await inConfigOrder(api.getConfig);
+    } catch {
+      // IPC errors can contain excerpts of the config, potentially including secrets.
+      // Keep an actionable recovery state instead of showing raw text or preview data.
+      startupPhase.value = "failed";
+      return false;
     }
+
+    config.value = cfg;
+    startupPhase.value = "ready";
+    // The apply-path scan can write to disk and must run only after a successful read.
+    void Promise.all([
+      scanApps(true, true),
+      refreshRuntimeStatuses(),
+      detectPorts(true),
+      cfg.clash.enabled ? refreshClashStatus(true) : Promise.resolve(),
+    ]);
+    return true;
   }
 
   async function scanApps(applyDetectedPaths = true, silent = false) {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || startupPhase.value !== "ready") return;
     scanning.value = true;
     try {
       const results = applyDetectedPaths
@@ -563,7 +568,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
   return {
     config,
     configPath,
-    loading,
+    startupPhase,
     scanning,
     probingPorts,
     runningDiagnostics,

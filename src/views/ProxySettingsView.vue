@@ -218,9 +218,9 @@ async function submitPreferences() {
           <span class="text-slate-600">Windows 系统代理状态（只读检测，ProxyHub 不会修改）</span>
           <span
             class="font-mono font-semibold"
-            :class="store.systemProxy.enabled ? 'text-emerald-700' : 'text-slate-400'"
+            :class="store.systemProxy?.enabled ? 'text-emerald-700' : 'text-slate-400'"
           >
-            {{ store.systemProxy.enabled ? store.systemProxy.server || "已启用" : "未启用" }}
+            {{ store.systemProxy?.enabled ? store.systemProxy.server || "已启用" : (store.systemProxy || !store.isDesktop ? "未启用" : "状态未知") }}
           </span>
         </div>
 

@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { desktopConfig } from "./fixtures/desktop-config";
 
 for (const viewport of [{ width: 940, height: 640 }, { width: 390, height: 750 }]) {
   test(`editor has a labelled, keyboard-safe recovery path at ${viewport.width}px`, async ({ page }) => {
@@ -70,7 +71,7 @@ test("export dialog is named, closes with Escape and restores the launching cont
 
 test("conflict dialog defaults to cancel and Enter does not restart a process", async ({ page }) => {
   // Bridge stubs only: never start, stop or query a real process.
-  await page.addInitScript(() => {
+  await page.addInitScript((config) => {
     const calls: unknown[] = [];
     Object.defineProperty(window, "__launchCalls", { value: calls });
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {
@@ -80,13 +81,14 @@ test("conflict dialog defaults to cancel and Enter does not restart a process", 
           return { status: "conflict", message: "已有实例", pid: null, effectiveProxy: null,
             runningInstances: [{ pid: 42, name: "fixture.exe", exePath: "" }] };
         }
-        if (command === "get_config") throw new Error("preserve fixture defaults");
+        if (command === "get_config") return config;
+        if (["scan_installed_apps", "get_runtime_statuses", "detect_local_proxies"].includes(command)) return [];
         if (command === "get_config_path") return "";
         if (command === "get_system_proxy") return { enabled: false, server: null, bypass: null };
         throw new Error(`Unexpected command: ${command}`);
       },
     } });
-  });
+  }, desktopConfig);
   await page.goto("/");
   const trigger = page.getByRole("button", { name: "启动", exact: true }).first();
   await trigger.click();

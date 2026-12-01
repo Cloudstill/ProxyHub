@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, onMounted, ref } from "vue";
+import { defineAsyncComponent, nextTick, onMounted, ref } from "vue";
 import {
   Activity,
   AppWindow,
@@ -12,6 +12,7 @@ import {
 } from "lucide-vue-next";
 import { useProxyHubStore } from "./stores/proxyhub";
 import { dialogNoticeHost } from "./components/dialogNoticeHost";
+import StartupRecovery from "./components/StartupRecovery.vue";
 import AppsView from "./views/AppsView.vue";
 
 const DiagnosticsView = defineAsyncComponent(() => import("./views/DiagnosticsView.vue"));
@@ -33,6 +34,12 @@ function switchTab(tab: TabId) {
 function openDiagnosticsForApp(appId: string) {
   diagnosticsTargetAppId.value = appId;
   activeTab.value = "diagnostics";
+}
+
+async function retryConfig() {
+  if (store.startupPhase !== "failed" || !(await store.initialize())) return;
+  await nextTick();
+  document.getElementById("primary-apps-tab")?.focus();
 }
 
 onMounted(() => {
@@ -72,7 +79,7 @@ onMounted(() => {
         </div>
 
         <!-- Primary Nav Tabs -->
-        <nav class="inline-flex rounded-xl bg-slate-100 p-1">
+        <nav v-if="store.startupPhase === 'ready'" aria-label="主导航" class="inline-flex rounded-xl bg-slate-100 p-1">
           <button
             v-for="tab in [
               { id: 'apps', label: '应用管理', icon: AppWindow },
@@ -80,6 +87,7 @@ onMounted(() => {
               { id: 'diagnostics', label: '网络诊断', icon: Activity },
             ]"
             :key="tab.id"
+            :id="`primary-${tab.id}-tab`"
             type="button"
             class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all"
             :class="
@@ -98,72 +106,80 @@ onMounted(() => {
 
     <!-- Main Container -->
     <main class="mx-auto w-full max-w-6xl flex-1 px-5 py-6 space-y-6">
-      <!-- Top Summary Stats (matching prototype) -->
-      <section class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div class="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex items-center justify-between">
-          <div>
-            <div class="text-xs font-medium text-slate-500">已配置应用</div>
-            <div class="mt-1 text-2xl font-bold text-slate-900">{{ store.totalAppsCount }}</div>
-            <div class="mt-0.5 text-[11px] text-slate-400">
-              本机已定位 {{ store.installedCount }} 个可执行入口
+      <StartupRecovery
+        v-if="store.startupPhase !== 'ready'"
+        :phase="store.startupPhase"
+        :path="store.configPath"
+        @retry="retryConfig"
+      />
+      <template v-else>
+        <!-- Top Summary Stats (matching prototype) -->
+        <section class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div class="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex items-center justify-between">
+            <div>
+              <div class="text-xs font-medium text-slate-500">已配置应用</div>
+              <div class="mt-1 text-2xl font-bold text-slate-900">{{ store.totalAppsCount }}</div>
+              <div class="mt-0.5 text-[11px] text-slate-400">
+                本机已定位 {{ store.installedCount }} 个可执行入口
+              </div>
+            </div>
+            <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
+              <AppWindow class="h-5 w-5" />
             </div>
           </div>
-          <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
-            <AppWindow class="h-5 w-5" />
-          </div>
-        </div>
 
-        <div class="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex items-center justify-between">
-          <div>
-            <div class="text-xs font-medium text-slate-500">独立代理</div>
-            <div class="mt-1 text-2xl font-bold text-indigo-600">{{ store.independentProxyCount }}</div>
-            <div class="mt-0.5 text-[11px] text-slate-400">
-              本地代理 / 自定义进程级注入
+          <div class="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex items-center justify-between">
+            <div>
+              <div class="text-xs font-medium text-slate-500">独立代理</div>
+              <div class="mt-1 text-2xl font-bold text-indigo-600">{{ store.independentProxyCount }}</div>
+              <div class="mt-0.5 text-[11px] text-slate-400">
+                本地代理 / 自定义进程级注入
+              </div>
+            </div>
+            <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
+              <Network class="h-5 w-5" />
             </div>
           </div>
-          <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
-            <Network class="h-5 w-5" />
-          </div>
-        </div>
 
-        <div class="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex items-center justify-between">
-          <div>
-            <div class="text-xs font-medium text-slate-500">默认端口</div>
-            <div class="mt-1 flex items-baseline gap-2">
-              <span class="text-2xl font-bold font-mono text-slate-900">
-                {{ store.config.globalProxy.port }}
-              </span>
-              <span
-                class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                :class="
-                  store.defaultPortOnline
-                    ? 'bg-emerald-50 text-emerald-700'
-                    : 'bg-slate-100 text-slate-500'
-                "
-              >
+          <div class="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex items-center justify-between">
+            <div>
+              <div class="text-xs font-medium text-slate-500">默认端口</div>
+              <div class="mt-1 flex items-baseline gap-2">
+                <span class="text-2xl font-bold font-mono text-slate-900">
+                  {{ store.config.globalProxy.port }}
+                </span>
                 <span
-                  class="h-1.5 w-1.5 rounded-full"
-                  :class="store.defaultPortOnline ? 'bg-emerald-500' : 'bg-slate-400'"
-                />
-                {{ store.defaultPortOnline ? "端口活跃" : "未探测到监听" }}
-              </span>
+                  class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  :class="
+                    store.defaultPortOnline
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-slate-100 text-slate-500'
+                  "
+                >
+                  <span
+                    class="h-1.5 w-1.5 rounded-full"
+                    :class="store.defaultPortOnline ? 'bg-emerald-500' : 'bg-slate-400'"
+                  />
+                  {{ store.defaultPortOnline ? "端口活跃" : "未探测到监听" }}
+                </span>
+              </div>
+              <div class="mt-0.5 text-[11px] font-mono text-slate-400">
+                {{ store.config.globalProxy.protocol }}://{{ store.config.globalProxy.host }}
+              </div>
             </div>
-            <div class="mt-0.5 text-[11px] font-mono text-slate-400">
-              {{ store.config.globalProxy.protocol }}://{{ store.config.globalProxy.host }}
+            <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
+              <Activity class="h-5 w-5" />
             </div>
           </div>
-          <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
-            <Activity class="h-5 w-5" />
-          </div>
-        </div>
-      </section>
+        </section>
 
-      <!-- Active View -->
-      <section>
-        <AppsView v-if="activeTab === 'apps'" @diagnose-app="openDiagnosticsForApp" />
-        <ProxySettingsView v-else-if="activeTab === 'proxy'" />
-        <DiagnosticsView v-else :initial-app-id="diagnosticsTargetAppId" />
-      </section>
+        <!-- Active View -->
+        <section>
+          <AppsView v-if="activeTab === 'apps'" @diagnose-app="openDiagnosticsForApp" />
+          <ProxySettingsView v-else-if="activeTab === 'proxy'" />
+          <DiagnosticsView v-else :initial-app-id="diagnosticsTargetAppId" />
+        </section>
+      </template>
     </main>
 
     <!-- Toast Notifications -->

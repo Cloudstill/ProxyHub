@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { desktopConfig } from "./fixtures/desktop-config";
 
 test("reactive profile can switch mode and its configuration is updated", async ({ page }) => {
   await page.goto("/");
@@ -30,7 +31,7 @@ test("preview export masks the documented credentials by default", async ({ page
 });
 
 test("app diagnostic invokes its target and ignores an earlier result", async ({ page }) => {
-  await page.addInitScript(() => {
+  await page.addInitScript((config) => {
     const fixture = {
       invocations: [] as (string | null)[],
       finishFirst: null as null | (() => void),
@@ -57,17 +58,15 @@ test("app diagnostic invokes its target and ignores an earlier result", async ({
               markdown: "TEST",
             };
           }
-          if (command === "get_config") {
-            // Leave the renderer's built-in preview config available for this fixture.
-            throw new Error("mock skips configuration");
-          }
+          if (command === "get_config") return config;
+          if (["scan_installed_apps", "get_runtime_statuses", "detect_local_proxies"].includes(command)) return [];
           if (command === "get_config_path") return "";
           if (command === "get_system_proxy") return { enabled: false, server: null, bypass: null };
           throw new Error(`Unexpected command: ${command}`);
         },
       },
     });
-  });
+  }, desktopConfig);
   await page.goto("/");
   const diagnose = page.getByTitle("诊断此应用的代理链路");
   await diagnose.first().click();

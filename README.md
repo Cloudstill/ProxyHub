@@ -24,11 +24,19 @@ pnpm tauri dev
 # 仅检查前端类型并构建
 pnpm build
 
-# 运行 Rust 单元测试
-cargo test --manifest-path src-tauri/Cargo.toml
+# 运行 Rust 单元测试（使用仓库锁定的依赖）
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+# 运行 Chromium 渲染层回归测试
+pnpm exec playwright install chromium
+pnpm test:renderer
 
 # 构建桌面安装包
 pnpm tauri build
 ```
+
+渲染层测试会构建新产物，并在 Chromium 中验证代理模式切换、脱敏预览和诊断入口。
+其中诊断测试只模拟 Tauri IPC，不访问外部网络，不代表 Windows 客户端实机验证。
+CI 另在 Windows 上运行原生 Rust 测试。
 
 更多架构设计与路线图请参见 [PLAN.md](./PLAN.md)。

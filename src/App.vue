@@ -42,6 +42,13 @@ async function retryConfig() {
   document.getElementById("primary-apps-tab")?.focus();
 }
 
+async function reloadConflict() {
+  if (!(await store.reloadConflictedConfig())) return;
+  diagnosticsTargetAppId.value = null;
+  await nextTick();
+  document.getElementById(`primary-${activeTab.value}-tab`)?.focus();
+}
+
 onMounted(() => {
   void store.initialize();
 });
@@ -173,8 +180,8 @@ onMounted(() => {
           </div>
         </section>
 
-        <!-- Active View -->
-        <section>
+        <!-- A deliberate reload discards the old editor, including open modal drafts. -->
+        <section :key="store.configEpoch">
           <AppsView v-if="activeTab === 'apps'" @diagnose-app="openDiagnosticsForApp" />
           <ProxySettingsView v-else-if="activeTab === 'proxy'" />
           <DiagnosticsView v-else :initial-app-id="diagnosticsTargetAppId" />
@@ -184,8 +191,21 @@ onMounted(() => {
 
     <!-- Toast Notifications -->
     <Teleport :to="dialogNoticeHost ?? 'body'" :disabled="!dialogNoticeHost">
-    <div v-if="store.toasts.length" class="flex flex-col gap-2"
+    <div v-if="store.toasts.length || store.revisionConflict" class="flex flex-col gap-2"
       :class="dialogNoticeHost ? 'px-4 py-2' : 'fixed bottom-4 inset-x-4 z-50 sm:left-auto sm:max-w-sm'">
+      <section v-if="store.revisionConflict" aria-labelledby="conflict-title"
+        class="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 shadow-md">
+        <h2 id="conflict-title" class="font-semibold">磁盘上的配置已更改</h2>
+        <p role="alert" class="mt-1 text-xs">为避免覆盖其他改动，已暂停保存。可以先复制未保存的内容，再重新读取。</p>
+        <p v-if="store.reloadConflictError" role="alert" class="mt-2 text-xs">
+          读取失败。请检查文件权限或从备份修复配置后重试。
+          <code v-if="store.configPath" class="break-all select-all">{{ store.configPath }}</code>
+        </p>
+        <button type="button" :aria-disabled="store.reloadingConflict" @click="reloadConflict"
+          class="mt-2 min-h-9 rounded-lg bg-amber-900 px-3 text-xs font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 aria-disabled:opacity-60">
+          {{ store.reloadingConflict ? "正在重新读取…" : "放弃未保存的编辑并重新读取" }}
+        </button>
+      </section>
       <div
         v-for="toast in store.toasts"
         :key="toast.id"

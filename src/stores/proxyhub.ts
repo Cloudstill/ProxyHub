@@ -169,6 +169,12 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
   const startupPhase = ref<"idle" | "loading" | "failed" | "retrying" | "ready">(
     isTauriRuntime() ? "idle" : "ready"
   );
+  // A conflict is sticky until the user elects to discard unsaved drafts. Keep the
+  // editor mounted so they can copy their work; don't replay a rejected request.
+  const revisionConflict = ref(false);
+  const reloadingConflict = ref(false);
+  const reloadConflictError = ref(false);
+  const configEpoch = ref(0);
   const scanning = ref(false);
   const probingPorts = ref(false);
   const runningDiagnostics = ref(false);
@@ -225,13 +231,63 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     return result;
   }
 
-  function acceptConfig(write: () => Promise<ProxyHubConfig>) {
+  const conflictNotice = "磁盘上的配置已更改，本次操作未保存。请重新读取后再编辑。";
+
+  function inWriteOrder<T>(task: () => Promise<T>): Promise<T> {
+    // Reject at enqueue as well as at execution. A click made while the reload
+    // was pending must not apply an old form against the newly loaded revision.
+    if (revisionConflict.value) return Promise.reject(new Error(conflictNotice));
+    const epoch = configEpoch.value;
     return inConfigOrder(async () => {
       if (startupPhase.value !== "ready") throw new Error("请先恢复本地配置");
+      if (revisionConflict.value || epoch !== configEpoch.value) throw new Error(conflictNotice);
+      try {
+        return await task();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!message.startsWith("CONFIG_REVISION_CONFLICT:")) throw err;
+        revisionConflict.value = true;
+        throw new Error(conflictNotice);
+      }
+    });
+  }
+
+  function acceptConfig(write: () => Promise<ProxyHubConfig>) {
+    return inWriteOrder(async () => {
       const committed = await write();
       config.value = committed;
       return committed;
     });
+  }
+
+  async function reloadConflictedConfig(): Promise<boolean> {
+    if (!revisionConflict.value || reloadingConflict.value) return false;
+    reloadingConflict.value = true;
+    reloadConflictError.value = false;
+    try {
+      await inConfigOrder(async () => {
+        const current = await api.reloadConflictedConfig();
+        config.value = current;
+        ++configEpoch.value;
+        discoveryMap.value = {};
+        runtimeMap.value = {};
+        diagnosticReport.value = null;
+        ++latestDiagnosticRun;
+        runningDiagnostics.value = false;
+        clashStatus.value = null;
+        revisionConflict.value = false;
+      });
+      notify("success", "已重新读取配置，未重试之前的保存。");
+      // Refresh display data only. Reload is not consent to persist new paths.
+      void Promise.all([scanApps(false, true), refreshRuntimeStatuses(), detectPorts(true)]);
+      return true;
+    } catch {
+      // Don't display parser input, paths other than configPath, or secrets.
+      reloadConflictError.value = true;
+      return false;
+    } finally {
+      reloadingConflict.value = false;
+    }
   }
 
   async function initialize(): Promise<boolean> {
@@ -269,7 +325,7 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     scanning.value = true;
     try {
       const results = applyDetectedPaths
-        ? await inConfigOrder(async () => {
+        ? await inWriteOrder(async () => {
             const found = await api.scanInstalledApps(true);
             // This command can persist detected paths. Keep its follow-up read
             // inside the same operation so it cannot undo a later save/import.
@@ -569,6 +625,11 @@ export const useProxyHubStore = defineStore("proxyhub", () => {
     config,
     configPath,
     startupPhase,
+    revisionConflict,
+    reloadingConflict,
+    reloadConflictError,
+    configEpoch,
+    reloadConflictedConfig,
     scanning,
     probingPorts,
     runningDiagnostics,

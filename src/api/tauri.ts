@@ -24,6 +24,7 @@ export function isTauriRuntime(): boolean {
 
 export const api = {
   getConfig: () => invoke<ProxyHubConfig>("get_config"),
+  reloadConflictedConfig: () => invoke<ProxyHubConfig>("get_config", { reloadConflict: true }),
   getConfigPath: () => invoke<string>("get_config_path"),
   updateGlobalProxy: (globalProxy: GlobalProxyConfig) =>
     invoke<ProxyHubConfig>("update_global_proxy", { globalProxy }),

@@ -24,12 +24,16 @@ pub struct AppState {
 }
 
 #[tauri::command]
-pub fn get_config(state: State<'_, AppState>) -> Result<ProxyHubConfig, String> {
-    state
-        .config
-        .lock()
-        .map_err(|_| "配置锁异常".to_string())?
-        .read_or_retry()
+pub fn get_config(
+    state: State<'_, AppState>,
+    reload_conflict: Option<bool>,
+) -> Result<ProxyHubConfig, String> {
+    let mut session = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
+    if reload_conflict == Some(true) {
+        session.reload_after_conflict()
+    } else {
+        session.read_or_retry()
+    }
 }
 
 #[tauri::command]

@@ -274,8 +274,11 @@ pub fn config_file_path() -> Result<PathBuf, String> {
 struct LoadedConfig {
     path: PathBuf,
     config: ProxyHubConfig,
-    file_existed: bool,
+    // Bytes actually read (not reserialized, including migrated or hand-formatted JSON).
+    revision: Option<Vec<u8>>,
 }
+
+const CONFIG_CONFLICT: &str = "CONFIG_REVISION_CONFLICT: 磁盘配置已更改，本次未保存。请重新读取配置，或重启 ProxyHub。";
 
 pub(crate) struct ConfigSession {
     loaded: Result<LoadedConfig, String>,
@@ -298,32 +301,43 @@ impl ConfigSession {
     // Only the explicit config read may retry recovery. Older renderers that
     // continue to send writes must not implicitly replace an unreadable file.
     pub(crate) fn read_or_retry(&mut self) -> Result<ProxyHubConfig, String> {
-        self.read_or_retry_with(load_config)
+        self.read_or_retry_with(false, load_config)
+    }
+
+    pub(crate) fn reload_after_conflict(&mut self) -> Result<ProxyHubConfig, String> {
+        self.read_or_retry_with(true, load_config)
     }
 
     fn read_or_retry_with(
         &mut self,
+        allow_conflict_reload: bool,
         load: impl FnOnce() -> Result<LoadedConfig, String>,
     ) -> Result<ProxyHubConfig, String> {
-        if self.loaded.is_err() {
-            self.loaded = load();
+        if let Err(err) = &self.loaded {
+            if err == CONFIG_CONFLICT {
+                if !allow_conflict_reload {
+                    return Err(err.clone());
+                }
+                // Leave the explicit-reload gate in place if the new file cannot be read.
+                self.loaded = Ok(load()?);
+            } else {
+                self.loaded = load();
+            }
         }
         self.ready().cloned()
     }
 
     pub(crate) fn commit(&mut self, next: ProxyHubConfig) -> Result<ProxyHubConfig, String> {
         let loaded = self.loaded.as_mut().map_err(|err| err.clone())?;
-        match save_config_at(&loaded.path, &next, loaded.file_existed)? {
-            PublishConfig::Written => {
-                loaded.file_existed = true;
+        match save_config_at(&loaded.path, &next, loaded.revision.as_deref())? {
+            PublishConfig::Written(bytes) => {
+                loaded.revision = Some(bytes);
                 loaded.config = next;
                 Ok(loaded.config.clone())
             }
-            PublishConfig::AlreadyExists => {
-                let message =
-                    "磁盘上已有配置文件，未覆盖。请重启 ProxyHub 以读取该文件。".to_string();
-                self.loaded = Err(message.clone());
-                Err(message)
+            PublishConfig::Conflict => {
+                self.loaded = Err(CONFIG_CONFLICT.to_string());
+                Err(CONFIG_CONFLICT.to_string())
             }
         }
     }
@@ -340,14 +354,14 @@ fn load_config_at(path: PathBuf) -> Result<LoadedConfig, String> {
         Ok(raw) => Ok(LoadedConfig {
             path,
             config: decode_config(&raw)?,
-            file_existed: true,
+            revision: Some(raw.into_bytes()),
         }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             match fs::symlink_metadata(&path) {
                 Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(LoadedConfig {
                     path,
                     config: ProxyHubConfig::default(),
-                    file_existed: false,
+                    revision: None,
                 }),
                 _ => Err(format!("配置文件无法读取，原文件未修改: {err}")),
             }
@@ -358,11 +372,31 @@ fn load_config_at(path: PathBuf) -> Result<LoadedConfig, String> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum PublishConfig {
-    Written,
-    AlreadyExists,
+    Written(Vec<u8>),
+    Conflict,
 }
 
-fn save_config_at(path: &Path, cfg: &ProxyHubConfig, replace: bool) -> Result<PublishConfig, String> {
+// Lock a stable sidecar, never the target inode (which is replaced during publication).
+// The sidecar contains no settings and must not be removed as cleanup: two open inodes
+// under the same name would let concurrent writers enter the critical section.
+fn lock_writer(path: &Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(path.with_extension("json.lock"))
+        .map_err(|err| format!("无法打开配置写入锁: {err}"))?;
+    lock.try_lock().map_err(|err| match err {
+        fs::TryLockError::WouldBlock => "另一项配置保存正在进行，请稍后重试。".to_string(),
+        fs::TryLockError::Error(err) => format!("无法锁定配置文件: {err}"),
+    })?;
+    Ok(lock)
+}
+
+fn save_config_at(path: &Path, cfg: &ProxyHubConfig, expected: Option<&[u8]>) -> Result<PublishConfig, String> {
     let content = serde_json::to_vec_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
     let temp_path = path.with_file_name(format!(".config-{}.tmp", Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
@@ -381,17 +415,28 @@ fn save_config_at(path: &Path, cfg: &ProxyHubConfig, replace: bool) -> Result<Pu
     let publication = result
         .map_err(|e| format!("保存配置失败: {e}"))
         .and_then(|_| {
-            if replace {
+            let _lock = lock_writer(path)?;
+            if let Some(previous_bytes) = expected {
+                // Check and publish under the same OS lock across all cooperating writers.
+                // Non-cooperating editors can still race after this check.
+                match fs::read(path) {
+                    Ok(current) if current == previous_bytes => {}
+                    Ok(_) => return Ok(PublishConfig::Conflict),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(PublishConfig::Conflict);
+                    }
+                    Err(err) => return Err(format!("无法验证磁盘配置，本次未保存: {err}")),
+                }
                 fs::rename(&temp_path, path)
-                    .map(|()| PublishConfig::Written)
+                    .map(|()| PublishConfig::Written(content))
                     .map_err(|e| format!("保存配置失败: {e}"))
             } else {
                 // Publish a complete file without replacing an externally
                 // restored config or a concurrent first save.
                 match fs::hard_link(&temp_path, path) {
-                    Ok(()) => Ok(PublishConfig::Written),
+                    Ok(()) => Ok(PublishConfig::Written(content)),
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        Ok(PublishConfig::AlreadyExists)
+                        Ok(PublishConfig::Conflict)
                     }
                     Err(err) => Err(format!(
                         "无法安全创建配置文件，请检查配置目录权限与文件系统的硬链接支持: {err}"
@@ -539,9 +584,9 @@ mod tests {
 
         let blocked = dir.0.join("blocked");
         fs::create_dir(&blocked).unwrap();
-        assert!(save_config_at(&blocked, &next, true).is_err());
+        assert!(save_config_at(&blocked, &next, Some(b"old")).is_err());
         assert!(blocked.is_dir());
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+        assert!(!fs::read_dir(&dir.0).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tmp")));
     }
 
     #[test]
@@ -566,7 +611,7 @@ mod tests {
 
             assert_eq!(
                 session
-                    .read_or_retry_with(|| load_config_at(path.clone()))
+                    .read_or_retry_with(true, || load_config_at(path.clone()))
                     .unwrap_err(),
                 err
             );
@@ -591,7 +636,7 @@ mod tests {
 
         assert!(session.commit(ProxyHubConfig::default()).is_err());
         let live = session
-            .read_or_retry_with(|| load_config_at(path.clone()))
+            .read_or_retry_with(true, || load_config_at(path.clone()))
             .unwrap();
         assert_eq!(live.global_proxy.port, 8101);
         assert_eq!(live.schema_version, CURRENT_SCHEMA_VERSION);
@@ -602,7 +647,7 @@ mod tests {
         let backup = dir.0.join("retained-manually.json");
         fs::rename(&path, &backup).unwrap();
         let live = session
-            .read_or_retry_with(|| load_config_at(path.clone()))
+            .read_or_retry_with(true, || load_config_at(path.clone()))
             .unwrap();
         assert_eq!(live.global_proxy.port, 7897);
         assert!(!path.exists());
@@ -626,14 +671,93 @@ mod tests {
         assert!(session.commit(ProxyHubConfig::default()).is_err());
         assert!(session.ready().is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2); // retained config + stable lock
         assert_eq!(
             session
-                .read_or_retry_with(|| load_config_at(path.clone()))
+                .read_or_retry_with(true, || load_config_at(path.clone()))
                 .unwrap()
                 .global_proxy.port,
             8101
         );
+    }
+
+    #[test]
+    fn stale_settings_save_is_blocked_until_explicit_reload() {
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        let mut a = session_at(&path);
+        a.commit(ProxyHubConfig::default()).unwrap();
+        let mut b = session_at(&path);
+        let mut first = a.ready().unwrap().clone();
+        first.global_proxy.port = 8102;
+        a.commit(first).unwrap();
+        let first_bytes = fs::read(&path).unwrap();
+
+        let mut other = b.ready().unwrap().clone();
+        other.preferences.minimize_to_tray = false;
+        assert_eq!(b.commit(other).unwrap_err(), CONFIG_CONFLICT);
+        assert_eq!(fs::read(&path).unwrap(), first_bytes);
+        assert!(b.ready().is_err());
+        assert_eq!(b.read_or_retry_with(false, || panic!("implicit reload")).unwrap_err(), CONFIG_CONFLICT);
+        let mut current = b.read_or_retry_with(true, || load_config_at(path.clone())).unwrap();
+        assert_eq!(current.global_proxy.port, 8102);
+        assert!(current.preferences.minimize_to_tray);
+        current.preferences.minimize_to_tray = false;
+        b.commit(current).unwrap();
+        let fresh = session_at(&path);
+        let live = fresh.ready().unwrap();
+        assert_eq!(live.global_proxy.port, 8102);
+        assert!(!live.preferences.minimize_to_tray);
+    }
+
+    #[test]
+    fn formatting_edits_and_deleted_files_are_not_silently_replaced() {
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        let mut writer = session_at(&path);
+        writer.commit(ProxyHubConfig::default()).unwrap();
+        let mut changed = fs::read(&path).unwrap();
+        changed.push(b'\n');
+        fs::write(&path, &changed).unwrap();
+        assert_eq!(writer.commit(ProxyHubConfig::default()).unwrap_err(), CONFIG_CONFLICT);
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        let mut writer = session_at(&path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(writer.commit(ProxyHubConfig::default()).unwrap_err(), CONFIG_CONFLICT);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn another_process_holding_the_lock_blocks_publication_without_stale_lock_cleanup() {
+        const CHILD_PATH: &str = "PROXYHUB_TEST_CHILD_LOCK_PATH";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let path = PathBuf::from(path);
+            let mut session = session_at(&path);
+            let mut other = session.ready().unwrap().clone();
+            other.global_proxy.port = 8102;
+            let err = session.commit(other).unwrap_err();
+            assert!(err.contains("请稍后重试"), "{err}");
+            assert!(session.ready().is_ok()); // a busy lock isn't a stale revision
+            return;
+        }
+        let dir = TestDir::new();
+        let path = dir.config_path();
+        let mut a = session_at(&path);
+        a.commit(ProxyHubConfig::default()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let lock = lock_writer(&path).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD_PATH, &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(lock);
+        let mut other = a.ready().unwrap().clone();
+        other.global_proxy.port = 8102;
+        assert_eq!(a.commit(other).unwrap().global_proxy.port, 8102);
     }
 
     #[test]

@@ -5,6 +5,7 @@ description = "ProxyHub — AI Application Proxy Manager"
 authors = ["ProxyHub Contributors"]
 license = "MIT"
 edition = "2021"
+rust-version = "1.89" # std::fs::File::try_lock
 
 [lib]
 name = "proxyhub_lib"

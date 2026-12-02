@@ -48,7 +48,13 @@ class InstalledSmokeTests(unittest.TestCase):
 
             def popen(command, *, cwd, executable=None, env=None):
                 if executable is not None:
-                    self.assertEqual(executable, str(installer))
+                    # The runner may spell its TEMP directory with a Windows 8.3
+                    # alias while the harness resolves the executable to its long path.
+                    # Also exercise different path spellings on non-Windows hosts.
+                    alias = root / ".." / root.name / installer.name
+                    self.assertNotEqual(str(alias), executable)
+                    self.assertTrue(Path(executable).samefile(alias))
+                    self.assertTrue(Path(executable).samefile(installer))
                     self.assertEqual(cwd.name, "workspace-free cwd")
                     destination = Path(command.split(" /D=", 1)[1])
                     destination.mkdir()
@@ -56,7 +62,7 @@ class InstalledSmokeTests(unittest.TestCase):
                     return setup
                 self.assertEqual(Path(command[0]).name, "proxyhub.exe")
                 self.assertEqual(cwd.name, "workspace-free cwd")
-                self.assertEqual(Path(env["WEBVIEW2_USER_DATA_FOLDER"]).parent, cwd.parent)
+                self.assertTrue(Path(env["WEBVIEW2_USER_DATA_FOLDER"]).parent.samefile(cwd.parent))
                 cfg = root / "ProxyHub" / "ProxyHub" / "config" / "config.json"
                 self.assertIn(b'"apps": []', cfg.read_bytes())
                 if mutate_config:
